@@ -312,17 +312,56 @@ fn newest_crash_contexts(temp: &Path, n: usize) -> Vec<PathBuf> {
     found.into_iter().take(n).map(|(_, p)| p).collect()
 }
 
-pub fn run() -> Result<()> {
-    let exe = std::env::current_exe().context("locating larp.exe")?;
-    let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
-    let root = bin_dir.parent().unwrap_or(bin_dir);
+/// Where the files of the runs lie.
+struct Places {
+    /// The folder over the program's: a release's own.
+    root: PathBuf,
+    bin: PathBuf,
+    data: PathBuf,
+    /// The folder of `logs` and `data` where it is another than `root`: a
+    /// build tree's program, started by the launcher, has them in
+    /// `%LOCALAPPDATA%\larp` and not in `target`.
+    home: Option<PathBuf>,
+}
 
+impl Places {
+    /// `named` is `LARP_DATA_DIR`; `usual` the data folder of a run without it.
+    fn of(bin: &Path, named: Option<PathBuf>, usual: Option<PathBuf>) -> Self {
+        let root = bin.parent().unwrap_or(bin).to_path_buf();
+        let beside = root.join("data");
+        let data = match (named, usual) {
+            (Some(named), _) => named,
+            (None, Some(usual)) if !beside.is_dir() => usual,
+            _ => beside,
+        };
+        // Only a folder with a play log: a data folder chosen by hand may lie beside anything.
+        let home = data
+            .parent()
+            .filter(|home| *home != root && home.join("logs").join("play.log").is_file())
+            .map(Path::to_path_buf);
+        Self { root, bin: bin.to_path_buf(), data, home }
+    }
+
+    /// The folder the zip goes to.
+    fn out(&self) -> PathBuf {
+        let logs = self.home.as_ref().unwrap_or(&self.root).join("logs");
+        if logs.is_dir() { logs } else { self.root.clone() }
+    }
+}
+
+/// The files that go into the zip, decoded and redacted.
+fn gather(places: &Places, private: &Private) -> Vec<(String, Vec<u8>)> {
+    let Places { root, bin, data, home } = places;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let private = Private::of_this_pc();
-    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, &private, zip_name, path);
+    // Two folders may each have a file of one name: the first, the last runs' own, is taken.
+    let mut add_file = |zip_name: String, path: &Path| {
+        if !entries.iter().any(|(name, _)| *name == zip_name) {
+            add_text_file(&mut entries, private, zip_name, path);
+        }
+    };
 
-    // 1. logs\*.log beside larp
-    for dir in [root.join("logs"), bin_dir.join("logs")] {
+    // 1. logs\*.log of the last runs
+    for dir in home.iter().chain([root, bin]).map(|dir| dir.join("logs")) {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
@@ -335,19 +374,17 @@ pub fn run() -> Result<()> {
         }
     }
 
-    // 2. options.ini & controls.ini
+    // 2. options.ini & controls.ini (a build tree's lies beside the program)
     for name in ["options.ini", "controls.ini"] {
-        let p = root.join(name);
-        if p.is_file() {
-            add_file(name.to_owned(), &p);
+        for p in [root, bin].map(|dir| dir.join(name)) {
+            if p.is_file() {
+                add_file(name.to_owned(), &p);
+            }
         }
     }
 
     // 3. data\*\crashes.log & settings.ini
-    let data_dir = std::env::var_os("LARP_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("data"));
-    if let Ok(rd) = fs::read_dir(&data_dir) {
+    if let Ok(rd) = fs::read_dir(data) {
         for ent in rd.flatten() {
             let sub = ent.path();
             if sub.is_dir() {
@@ -367,16 +404,21 @@ pub fn run() -> Result<()> {
             }
         }
     }
+    entries
+}
+
+pub fn run() -> Result<()> {
+    let exe = std::env::current_exe().context("locating larp.exe")?;
+    let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let named = std::env::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let usual = larp_core::Config::load().ok().map(|c| c.data_dir);
+    let places = Places::of(bin_dir, named, usual);
+    let entries = gather(&places, &Private::of_this_pc());
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let out_dir = if root.join("logs").is_dir() {
-        root.join("logs")
-    } else {
-        root.to_path_buf()
-    };
-    let zip_path = out_dir.join(format!("larp-logs-{stamp}.zip"));
+    let zip_path = places.out().join(format!("larp-logs-{stamp}.zip"));
     write_zip(&zip_path, &entries)?;
 
     for (name, _) in &entries {
@@ -445,6 +487,106 @@ mod encoding_tests {
             decode_text(b"caf\xE9 crash at +0x19f4f58"),
             "caf\u{FFFD} crash at +0x19f4f58"
         );
+    }
+}
+
+#[cfg(test)]
+mod places_tests {
+    use super::{Places, Private, gather};
+    use std::path::{Path, PathBuf};
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("larp-ziplogs-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a scratch folder");
+            Dir(dir)
+        }
+
+        fn put(&self, files: &[&str]) {
+            for file in files {
+                let path = self.0.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, file).unwrap();
+            }
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The names in the zip, each file holding the path it was written to.
+    fn packed(places: &Places) -> Vec<(String, String)> {
+        let mut got: Vec<_> = gather(places, &Private::of(None, None, None))
+            .into_iter()
+            .map(|(name, text)| (name, String::from_utf8(text).unwrap()))
+            .collect();
+        got.sort();
+        got
+    }
+
+    fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+        of.iter().map(|&(a, b)| (a.to_owned(), b.to_owned())).collect()
+    }
+
+    /// A program built here and started by the launcher has its logs in the
+    /// folder of its data, not in `target`: `play.log` was left out of the zip.
+    #[test]
+    fn the_logs_of_a_build_tree_are_taken_from_its_home() {
+        let d = Dir::new("tree");
+        d.put(&["target/release/larp.exe", "target/release/controls.ini", "larp/logs/play.log", "larp/data/T/settings.ini"]);
+        let (bin, data) = (d.0.join("target/release"), d.0.join("larp/data"));
+        let want = pairs(&[
+            ("controls.ini", "target/release/controls.ini"),
+            ("data/T/settings.ini", "larp/data/T/settings.ini"),
+            ("logs/play.log", "larp/logs/play.log"),
+        ]);
+        // By the launcher, which names the folder, and by hand.
+        for places in [Places::of(&bin, Some(data.clone()), None), Places::of(&bin, None, Some(data))] {
+            assert_eq!(packed(&places), want);
+            assert_eq!(places.out(), d.0.join("larp/logs"));
+        }
+    }
+
+    /// A release has everything in its own folder, whatever another copy left in the usual one.
+    #[test]
+    fn a_release_packs_its_own_folder_alone() {
+        let d = Dir::new("release");
+        d.put(&["Larp/bin/larp.exe", "Larp/logs/play.log", "Larp/controls.ini", "Larp/data/T/crashes.log", "larp2/logs/play.log", "larp2/data/T/crashes.log"]);
+        let (root, usual) = (d.0.join("Larp"), d.0.join("larp2/data"));
+        for named in [None, Some(root.join("data"))] {
+            let places = Places::of(&root.join("bin"), named, Some(usual.clone()));
+            assert_eq!(
+                packed(&places),
+                pairs(&[("controls.ini", "Larp/controls.ini"), ("data/T/crashes.log", "Larp/data/T/crashes.log"), ("logs/play.log", "Larp/logs/play.log")])
+            );
+            assert_eq!(places.out(), root.join("logs"));
+        }
+    }
+
+    /// Logs beside a data folder chosen by hand are someone else's where no play log is among them.
+    #[test]
+    fn logs_that_are_not_larps_stay_out() {
+        let d = Dir::new("other");
+        d.put(&["Larp/bin/larp.exe", "Larp/logs/play.log", "disk/logs/bank.log", "disk/data/T/crashes.log"]);
+        let places = Places::of(&d.0.join("Larp/bin"), Some(d.0.join("disk/data")), None);
+        assert_eq!(packed(&places), pairs(&[("data/T/crashes.log", "disk/data/T/crashes.log"), ("logs/play.log", "Larp/logs/play.log")]));
+        assert_eq!(places.out(), d.0.join("Larp/logs"));
+        assert!(Path::new(&places.root).ends_with("Larp"));
+    }
+
+    /// One name in two folders is one entry: an unzip would write the second over the first.
+    #[test]
+    fn a_name_is_packed_once() {
+        let d = Dir::new("twice");
+        d.put(&["Larp/bin/larp.exe", "Larp/logs/play.log", "Larp/bin/logs/play.log", "Larp/bin/logs/old.log"]);
+        let places = Places::of(&d.0.join("Larp/bin"), None, None);
+        assert_eq!(packed(&places), pairs(&[("logs/old.log", "Larp/bin/logs/old.log"), ("logs/play.log", "Larp/logs/play.log")]));
     }
 }
 
