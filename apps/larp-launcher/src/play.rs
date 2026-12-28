@@ -1583,6 +1583,13 @@ pub fn achievements_file(s: &Settings, layer: Option<&Layer>) -> Option<std::pat
     Some(layer?.home.join("data").join(crate::paths::title_id(s.get("game_dir"))?).join(larp_achievements::FILE))
 }
 
+/// What asks `larp.exe` for the language of Windows, in front of its command: nothing written in
+/// `settings.ini` is English there. No variable, which would hold F10's own language row where it is;
+/// a language picked in F10 goes before this.
+fn language_arguments(s: &Settings) -> &'static [&'static str] {
+    if s.get("language") == "auto" { &["--lang", "auto"] } else { &[] }
+}
+
 /// The game's command line after `larp.exe`.
 pub fn arguments(s: &Settings) -> Vec<String> {
     let mut a = vec![
@@ -1719,7 +1726,7 @@ fn start_from(s: &mut Settings, layer: &Layer, extension: bool) -> anyhow::Resul
     }
     let out = std::fs::File::create(logs.join("play-out.log"))?;
     let mut cmd = std::process::Command::new(&layer.exe);
-    cmd.args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
+    cmd.args(language_arguments(s)).args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
     // The launcher's own LARP_* variables are not passed on: only what it sets.
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().to_ascii_uppercase().starts_with("LARP_") {
@@ -1746,6 +1753,15 @@ pub(crate) use tests::write_dll as write_test_dll;
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_automatic_language_is_asked_for_and_a_picked_one_is_in_the_file() {
+        let language = |s: &Settings| menu_choices(s, None).0.into_iter().find(|(k, _)| *k == "language").unwrap().1;
+        let mut s = Settings::default();
+        assert_eq!((language_arguments(&s), language(&s).as_str()), (&["--lang", "auto"][..], "default"));
+        s.set("language", "es");
+        assert_eq!((language_arguments(&s), language(&s).as_str()), (&[][..], "es"));
+    }
 
     /// A whole PE32+ x86-64 DLL, as `dll_ok` takes one: headers and one section in the file.
     pub(crate) fn write_dll(path: &Path) {
