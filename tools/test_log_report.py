@@ -144,6 +144,7 @@ class TestAnonymiseAndIo(unittest.TestCase):
         for text, expected in (
                 (r"at C:\Users\Some One\My Games\x.log, next", "at <path> next"),
                 (r"'C:\\Users\\Some One\\my play.log'", "'<path>'"),
+                (r"C:\\Users\\Some One\\x.log", "<path>"),
                 (r'"C:\Users\Some One"', '"<path>"'),
                 ("C:/Users/Some One/x.log", "<path>"),
                 (r"\\server\Some One\x.log", "<path>"),
