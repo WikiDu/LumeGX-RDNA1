@@ -684,6 +684,8 @@ const CONTROL_OPTIONS: &[&str] = &[
     "profile",
     "enabled",
     "sensitivity",
+    // The older name of the same: the game takes either, this one where the other is not there.
+    "mouse_sensitivity",
     "invert_y",
     "wheel_invert",
     "vehicle_auto_center",
@@ -694,6 +696,35 @@ const CONTROL_OPTIONS: &[&str] = &[
     "stick_drag_range",
     "flight_mouse",
 ];
+
+/// The values of `controls.ini` as the game reads them (`parse_ini_text` in larp's built-in
+/// keyboard): what follows a `;` or `#` on a line is a comment, a key with no value is not there.
+fn control_values(path: &Path) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok((text, _)) = read_ini(path) else { return out };
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
+        let code = line.split([';', '#']).next().unwrap_or_default().trim();
+        if !code.starts_with('[')
+            && let Some((k, v)) = code.split_once('=')
+            && !k.trim().is_empty()
+            && !v.trim().is_empty()
+        {
+            out.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    out
+}
+
+/// The profile `controls.ini` names, as the game takes its names: any case, and `default` for
+/// Modern PC. None where it names none the game knows.
+fn profile_in(values: &std::collections::HashMap<String, String>) -> Option<&'static str> {
+    match values.get("profile")?.to_ascii_lowercase().as_str() {
+        "classic" => Some("classic"),
+        "modern" | "default" => Some("modern"),
+        "custom" => Some("custom"),
+        _ => None,
+    }
+}
 
 /// The keyboard's scheme chosen (`keyboard`), as the built-in keyboard takes it: its profile in
 /// `controls.ini` ([`controls_ini`]). Classic or Modern PC where the file has another: every key
@@ -707,8 +738,9 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
     };
     let path = controls_ini(layer);
     let (text, encoding) = read_ini(&path)?;
-    let values = ini_values(&path);
-    if values.get("profile").map(String::as_str) == Some(profile) {
+    let values = control_values(&path);
+    let named = profile_in(&values);
+    if named == Some(profile) {
         return Ok(false);
     }
     let is_key = |line: &str| {
@@ -720,7 +752,7 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
     };
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     // The player's own keys: under Custom, or in a file that names no profile.
-    let own = matches!(values.get("profile").map(String::as_str), Some("custom") | None);
+    let own = named == Some("custom") || !values.contains_key("profile");
     let kept = path.with_file_name("controls.custom.ini");
     let mut options = Values::new();
     if profile != "custom" && lines.iter().any(|l| is_key(l)) {
@@ -731,6 +763,10 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
         // Back to Custom: the keys it had, with the options as they are now.
         lines = text.lines().map(str::to_owned).collect();
         options = CONTROL_OPTIONS.iter().filter(|k| **k != "profile").filter_map(|k| Some((*k, values.get(*k)?.clone()))).collect();
+        // Under its older name alone it would not count beside a `sensitivity` of the kept file.
+        if !values.contains_key("sensitivity") && let Some(v) = values.get("mouse_sensitivity") {
+            options.push(("sensitivity", v.clone()));
+        }
     }
     options.push(("profile", profile.to_owned()));
     let mut out = lines.join("\r\n");
@@ -748,7 +784,7 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
 /// Another folder's `controls.ini`, `from`, for a layer that has no keys of the player's yet.
 pub fn import_keys(from: &Path, layer: &Layer) {
     let to = controls_ini(layer);
-    let has_keys = |p: &Path| ini_values(p).keys().any(|k| !CONTROL_OPTIONS.contains(&k.as_str()));
+    let has_keys = |p: &Path| control_values(p).keys().any(|k| !CONTROL_OPTIONS.contains(&k.as_str()));
     if from.is_file() && !has_keys(&to) {
         let _ = std::fs::copy(from, to);
     }
@@ -877,7 +913,7 @@ fn held(layer: &Layer, id: &str) -> Held {
     let data = layer.home.join("data").join(id);
     let mut all = Held::new();
     for (place, values) in
-        [("f", ini_values(&data.join("settings.ini"))), ("m", ini_values(&data.join("menu_style.ini"))), ("c", ini_values(&controls_ini(layer)))]
+        [("f", ini_values(&data.join("settings.ini"))), ("m", ini_values(&data.join("menu_style.ini"))), ("c", control_values(&controls_ini(layer)))]
     {
         for (k, v) in values {
             let key = format!("{place}.{k}");
@@ -1036,7 +1072,7 @@ pub fn reset(s: &mut Settings, layer: Option<&Layer>) -> Result<usize, String> {
     let files: Vec<std::path::PathBuf> =
         titles.iter().flat_map(|t| ["settings.ini", "menu_style.ini"].map(|f| data.join(t).join(f))).collect();
     let keys = controls_ini(layer);
-    let had = ini_values(&keys);
+    let had = control_values(&keys);
     let mouse: Values = [("sensitivity", "1.0"), ("mouse_sensitivity", "1.0"), ("invert_y", "0")]
         .into_iter()
         .filter(|(k, v)| had.get(*k).is_some_and(|now| now != v))
@@ -1067,9 +1103,9 @@ pub fn reset(s: &mut Settings, layer: Option<&Layer>) -> Result<usize, String> {
 /// The built-in keyboard's scheme by its file: its profile, else Classic PC (the layer's default)
 /// unless the file binds keys.
 fn keys_scheme(layer: &Layer) -> String {
-    let controls = ini_values(&controls_ini(layer));
-    match controls.get("profile").map(String::as_str) {
-        Some(p @ ("classic" | "modern" | "custom")) => p.to_owned(),
+    let controls = control_values(&controls_ini(layer));
+    match profile_in(&controls) {
+        Some(p) => p.to_owned(),
         _ if controls.keys().all(|k| CONTROL_OPTIONS.contains(&k.as_str())) => "classic".to_owned(),
         _ => "custom".to_owned(),
     }
@@ -3616,6 +3652,57 @@ mod tests {
         assert!(!e.iter().any(|(n, _)| n == "LARP_MNK"));
         assert!(environment(&s, &layer, false, "x").iter().any(|(n, v)| n == "LARP_MNK" && v == "1"));
         assert!(e.iter().any(|(n, v)| n == "LARP_CONTROLS_INI" && *v == path.display().to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_older_sensitivity_name_is_an_option_and_stays_with_every_scheme() {
+        let d = scratch("keyboard-older-name");
+        let layer = layer_in(&d, true, false);
+        let path = controls_ini(&layer);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut s = Settings::default();
+        // No key of the player's in it: the layer's default scheme, not Custom.
+        std::fs::write(&path, "mouse_sensitivity = 0.25\r\n").unwrap();
+        assert_eq!(keys_scheme(&layer), "classic");
+        std::fs::write(&path, "sensitivity = 2\r\njump = J\r\nprofile = custom\r\n").unwrap();
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        std::fs::write(&path, "mouse_sensitivity = 0.25\r\nsprint = K\r\nprofile = classic\r\n").unwrap();
+        s.set("keyboard", "modern");
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        let values = control_values(&path);
+        assert_eq!(values.get("mouse_sensitivity").map(String::as_str), Some("0.25"));
+        assert!(!values.contains_key("sprint"));
+        // Back to the kept keys: the sensitivity in use, not the one of the kept file.
+        s.set("keyboard", "custom");
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        let values = control_values(&path);
+        assert_eq!(values.get("jump").map(String::as_str), Some("J"));
+        assert_eq!(values.get("sensitivity").map(String::as_str), Some("0.25"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_keyboards_file_is_read_as_the_game_reads_it() {
+        let d = scratch("keyboard-comments");
+        let layer = layer_in(&d, true, false);
+        let path = controls_ini(&layer);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (line, scheme) in [("profile = Classic", "classic"), ("profile = modern ; for now", "modern"), ("profile = default # as it was", "modern"), ("Profile = CUSTOM", "custom")] {
+            let text = format!("sensitivity = 1.5 ; quick\r\njump = J\r\n{line}\r\n");
+            std::fs::write(&path, &text).unwrap();
+            assert_eq!(keys_scheme(&layer), scheme, "{line}");
+            assert_eq!(held(&layer, "7952987A").get("c.sensitivity").map(String::as_str), Some("1.5"));
+            // The scheme it has already: the file and its keys stay.
+            let mut s = Settings::default();
+            s.set("keyboard", scheme);
+            assert!(!apply_keyboard(&s, &layer).unwrap(), "{line}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        // The player's own keys, with a comment behind the profile's name: kept for Custom.
+        std::fs::write(&path, "jump = J\r\nprofile = custom ; mine\r\n").unwrap();
+        assert!(apply_keyboard(&Settings::default(), &layer).unwrap());
+        assert!(path.with_file_name("controls.custom.ini").is_file());
         let _ = std::fs::remove_dir_all(&d);
     }
 
