@@ -47,10 +47,9 @@ fn last_error(what: &str) -> anyhow::Error {
 /// The host, port and path (with the query) of an `https` address.
 pub fn split(url: &str) -> Result<(String, u16, String)> {
     let rest = url.strip_prefix("https://").context("only https addresses are fetched")?;
-    let (authority, path) = match rest.find('/') {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, "/"),
-    };
+    // (What follows a `#` is not sent.)
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
     if authority.is_empty() || authority.contains('@') {
         bail!("no host in {url}");
     }
@@ -58,7 +57,8 @@ pub fn split(url: &str) -> Result<(String, u16, String)> {
         Some((h, p)) => (h, p.parse::<u16>().with_context(|| format!("port of {url}"))?),
         None => (authority, INTERNET_DEFAULT_HTTPS_PORT),
     };
-    Ok((host.to_owned(), port, path.to_owned()))
+    let path = if path.starts_with('/') { path.to_owned() } else { format!("/{path}") };
+    Ok((host.to_owned(), port, path))
 }
 
 /// A request sent and answered: its status, and the handles that keep it.
@@ -488,6 +488,11 @@ mod tests {
     fn only_https_addresses_with_a_host_are_taken() {
         assert_eq!(split("https://github.com/a/b?x=1").unwrap(), ("github.com".into(), 443, "/a/b?x=1".into()));
         assert_eq!(split("https://example.org:8443").unwrap(), ("example.org".into(), 8443, "/".into()));
+        // The host ends at the query or the fragment as well, with no path before it.
+        assert_eq!(split("https://example.org?a=/b").unwrap(), ("example.org".into(), 443, "/?a=/b".into()));
+        assert_eq!(split("https://example.org:8443?x=1#y").unwrap(), ("example.org".into(), 8443, "/?x=1".into()));
+        assert_eq!(split("https://example.org/a#b?c").unwrap(), ("example.org".into(), 443, "/a".into()));
+        assert!(split("https://?x=1").is_err());
         assert!(split("http://github.com/a").is_err());
         assert!(split("https:///a").is_err());
         assert!(split("https://user@host/a").is_err());
@@ -502,6 +507,7 @@ mod tests {
         for bad in [
             "http://github.com/a", "https://github.com.example.org/a", "https://notgithub.com/a", "https://api.github.com/a",
             "https://githubusercontent.com.example.org/a", "https://evilgithubusercontent.com/a", "https://github.com:8443/a", "/a", "https://github.com@example.org/a",
+            "https://example.org?x.githubusercontent.com", "https://example.org#x.githubusercontent.com/a",
         ] {
             assert!(!of_hosts(bad, &hosts), "{bad}");
         }
