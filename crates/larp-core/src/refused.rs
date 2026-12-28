@@ -55,9 +55,36 @@ pub fn memory(size: u64, left: u64) {
     }
 }
 
+#[cfg(windows)]
 fn ticks() -> u64 {
     // SAFETY: a plain call.
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+#[cfg(not(windows))]
+fn ticks() -> u64 {
+    0
+}
+
+/// The commit left and its limit, in bytes; none where Windows does not say, or under Wine, whose figures
+/// are not Windows'.
+#[cfg(windows)]
+fn commit() -> Option<[u64; 2]> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    if crate::wine::on_wine() {
+        return None;
+    }
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let read = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    read.then_some([m.ullAvailPageFile, m.ullTotalPageFile])
+}
+
+#[cfg(not(windows))]
+fn commit() -> Option<[u64; 2]> {
+    None
 }
 
 /// Whether a refusal `since` ms ago is named with `left` bytes of commit left now.
@@ -86,21 +113,14 @@ impl Write for Line {
     }
 }
 
-/// The line of a crash record where Windows refused memory shortly before; else empty. (Not under Wine,
-/// whose figures are not Windows'.)
+/// The line of a crash record where Windows refused memory shortly before; else empty.
 pub fn memory_line() -> Line {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let at = MEMORY_AT.load(Relaxed);
-    if at == 0 || crate::wine::on_wine() {
+    if at == 0 {
         return Line { text: [0; 224], len: 0 };
     }
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let read = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    let since = ticks().saturating_sub(at);
-    memory_said(read.then_some([m.ullAvailPageFile, m.ullTotalPageFile]), since, MEMORY_LEFT_MB.load(Relaxed))
+    let now = commit();
+    memory_said(now, ticks().saturating_sub(at), MEMORY_LEFT_MB.load(Relaxed))
 }
 
 /// `now`: the commit left and the limit, in bytes.
@@ -155,6 +175,7 @@ mod tests {
     }
 
     /// Alone in using the counts of the process: one test, in this order.
+    #[cfg(windows)]
     #[test]
     fn a_refusal_with_commit_enough_left_is_the_cards() {
         const GIB: u64 = 1 << 30;
