@@ -134,7 +134,11 @@ without the launcher.
   is your call to make in Windows Security, the script does not touch it.
 - **Low disk space warning** — a release `target` folder is large. Free
   space, or set `CARGO_TARGET_DIR` to a roomier drive (the script
-  honours it when verifying the output).
+  honours it when checking free space and verifying the output; a relative
+  path counts from the repository root). The replacement shaders still go
+  to the repository's own `target\shader-replace`, where a `larp.exe` built
+  elsewhere does not look, so link that folder beside the `.exe` once. The
+  script prints the command.
 
 ## Exit codes
 

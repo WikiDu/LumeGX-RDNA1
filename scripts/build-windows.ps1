@@ -290,8 +290,7 @@ try {
         'Diag'    { 'diag' }
         'Debug'   { 'debug' }
     }
-    $targetDir = $env:CARGO_TARGET_DIR
-    if (-not $targetDir) { $targetDir = Join-Path $RepoRoot 'target' }
+    $targetDir = Get-CargoTargetDir $RepoRoot
     $exe = Join-PathMany @($targetDir, $profileDir, "$Package.exe")
     if (-not (Test-Path -LiteralPath $exe)) {
         Write-Host ''
@@ -307,9 +306,20 @@ try {
     Write-Host ("  {0:N1} MB, SHA256 {1}" -f ($exeItem.Length / 1MB), $hash)
 
     if ($Package -eq 'larp') {
-        $shaderDir = Join-Path $targetDir 'shader-replace'
+        # apps\larp\build.rs always writes these to the repository's own
+        # target folder, whatever CARGO_TARGET_DIR says.
+        $shaderDir = Join-PathMany @($RepoRoot, 'target', 'shader-replace')
         if (Test-Path -LiteralPath $shaderDir) {
             Write-Host "  Replacement shaders: $shaderDir"
+            # Elsewhere, neither larp.exe nor the launcher (which drops
+            # LARP_SHADER_REPLACE) finds them, unless they are beside the exe.
+            $beside = Join-PathMany @($targetDir, $profileDir, 'shader-replace')
+            if ($targetDir -ne (Join-Path $RepoRoot 'target') -and
+                -not (Test-Path -LiteralPath $beside)) {
+                Write-Host '  larp.exe does not look there from this output folder. Link them beside it, once, in PowerShell:'
+                Write-Host ("    New-Item -ItemType Junction -Path '{0}' -Target '{1}'" -f
+                    ($beside -replace "'", "''"), ($shaderDir -replace "'", "''"))
+            }
         }
         else {
             Write-Host "  WARNING: $shaderDir not found; the build normally compiles replacement shaders there."
