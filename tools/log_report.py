@@ -98,10 +98,15 @@ LOD = re.compile(
 
 # ---------------------------------------------------------------- anonymise
 
+_FOLDERS = r"(?:[^\\/:*?\"<>|\r\n]+[\\/]+)*"
+
 _ANON_SUBS = [
-    (re.compile(r"[A-Za-z]:\\[^\s\"']*"), "<path>"),                     # C:\Users\...
-    (re.compile(r"\\\\[^\s\"']+"), "<path>"),                            # UNC
-    (re.compile(r"/(?:home|Users|root)/[^\s\"':]+"), "<path>"),          # /home/...
+    # A folder's name may have spaces ("C:\Users\Some One\..."): a quoted path goes to its quote,
+    # any other to its last separator and the word after it.
+    (re.compile(r"([\"'])(?:[A-Za-z]:[\\/]|\\\\|/(?:home|Users|root)/)[^\r\n]*?\1"), r"\1<path>\1"),
+    (re.compile(r"(?:[A-Za-z]:\\|(?<![A-Za-z])[A-Za-z]:/)[\\/]*" + _FOLDERS + r"[^\s\"']*"), "<path>"),  # C:\Users\...
+    (re.compile(r"\\\\" + _FOLDERS + r"[^\s\"']+"), "<path>"),  # UNC
+    (re.compile(r"/(?:home|Users|root)/" + _FOLDERS + r"[^\s\"':]+"), "<path>"),  # /home/...
     (re.compile(r"(?i)\b(?:user(?:name)?|host(?:name)?|computer(?:name)?)\s*[=:]\s*[^\s,;\"']+"),
      "<redacted>"),
     (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),
