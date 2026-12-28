@@ -492,6 +492,22 @@ mod tests {
         }
     }
 
+    /// A profile's description tells its numbers: draw distance, people and traffic, frame rate.
+    #[test]
+    fn the_descriptions_tell_the_profiles_own_numbers() {
+        use crate::texts::{Lang, text};
+        for p in PROFILES {
+            let of = |key| p.values.iter().find(|(k, _)| *k == key).unwrap().1.trim_end_matches('%');
+            assert_eq!(of("crowd_density"), of("traffic_density"), "{}: told as one", p.name);
+            let own = [of("draw_scale"), of("crowd_density"), of("frame_rate")];
+            for lang in Lang::ALL {
+                let tip = text(lang, p.tip);
+                let told: Vec<&str> = tip.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).collect();
+                assert_eq!(told, own, "{lang:?} {}: {tip}", p.name);
+            }
+        }
+    }
+
     #[test]
     fn the_next_lighter_mode_stays_with_its_upscaler() {
         assert_eq!(lighter_mode("fsr native").as_deref(), Some("fsr quality"));
