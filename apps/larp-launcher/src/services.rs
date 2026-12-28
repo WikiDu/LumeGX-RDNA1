@@ -180,6 +180,29 @@ fn windows_words(xml: &str, id: u32) -> Option<String> {
     })
 }
 
+/// How `crash::log_crashes_to` begins the record of a panic of the layer's own code.
+const PANIC: &str = "larp: panic on thread ";
+
+/// What the record at `at` (its `unix time` line) says ended the run. A panic has its place on that
+/// line and its message on the next. One that nothing catches ends the run as an exception, which is
+/// recorded behind it by its number alone: the panic of the same process says why.
+fn what_ended(lines: &[&str], at: usize) -> String {
+    let said = |at: usize| lines.get(at + 1).map_or("", |l| l.trim());
+    let process = |at: usize| lines[at].strip_prefix("unix time ")?.split_once(", process ")?.1.split([',', ' ']).next();
+    let panicked = if said(at).ends_with("(C++ rust_panic thrown)") {
+        let before = (0..at).rev().find(|&i| lines[i].starts_with("unix time "));
+        before.filter(|&i| said(i).starts_with(PANIC) && process(i) == process(at))
+    } else {
+        None
+    };
+    let at = panicked.unwrap_or(at);
+    let what = said(at);
+    match lines.get(at + 2).map(|l| l.trim()) {
+        Some(message) if what.starts_with(PANIC) && what.ends_with(':') && !message.is_empty() => format!("{what} {message}"),
+        _ => what.to_owned(),
+    }
+}
+
 fn newest_in(text: &str) -> Option<Crash> {
     let lines: Vec<&str> = text.lines().collect();
     for i in (0..lines.len()).rev() {
@@ -200,7 +223,7 @@ fn newest_in(text: &str) -> Option<Crash> {
             let memory = said(larp_core::refused::MEMORY_LINE).and_then(limit);
             let foreign = said("  another program's file: ").map(str::to_owned);
             let next = said("  next start: ").and_then(|n| n.split_once(':')).map(|(word, _)| word.to_owned());
-            return Some(Crash { when, what: lines.get(i + 1).map_or(String::new(), |l| l.trim().to_owned()), files, memory, foreign, next });
+            return Some(Crash { when, what: what_ended(&lines, i), files, memory, foreign, next });
         }
     }
     None
@@ -671,6 +694,23 @@ mod tests {
         assert!(is_gpu_crash("larp: host GPU failure: device removed after 1 submissions"));
         assert!(is_gpu_crash("A instância (0x887A0005)"));
         assert!(!is_gpu_crash("larp: unhandled exception 0xc0000005"));
+    }
+
+    #[test]
+    fn a_panic_says_why_also_behind_its_exception() {
+        let panic = "unix time 1798080000, process 77, thread 5 \"x\"\nlarp: panic on thread \"larp-io\": panicked at crates/larp-io/src/a.rs:10:5:\nno room for the page\n\n";
+        let ended = |process: u32| format!("unix time 1798080001, process {process}\nlarp: unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc56ca (C++ rust_panic thrown)\n#0 KERNELBASE.dll+0xc56ca\n\n");
+        let why = "larp: panic on thread \"larp-io\": panicked at crates/larp-io/src/a.rs:10:5: no room for the page";
+        assert_eq!(newest_in(panic).unwrap().what, why);
+        let both = newest_in(&format!("{panic}{}", ended(77))).unwrap();
+        assert_eq!((both.what.as_str(), both.when), (why, 1_798_080_001));
+        // Another run's panic is not this one's, and with none written the exception is all there is.
+        let exception = "larp: unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc56ca (C++ rust_panic thrown)";
+        assert_eq!(newest_in(&format!("{panic}{}", ended(78))).unwrap().what, exception);
+        assert_eq!(newest_in(&ended(77)).unwrap().what, exception);
+        // Any other crash after a panic is told as it is.
+        let other = format!("{panic}unix time 1798080002, process 77\nlarp: unhandled exception 0xc0000005 at a.dll+0x1\n");
+        assert_eq!(newest_in(&other).unwrap().what, "larp: unhandled exception 0xc0000005 at a.dll+0x1");
     }
 
     #[test]
