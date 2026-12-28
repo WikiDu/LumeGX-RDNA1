@@ -68,7 +68,8 @@ CARD_FULL = re.compile(
 CARD_STALL = re.compile(
     r"card memory: the card stalls near its budget, (\d+) MB in use of (\d+) MB with the "
     r"layer waiting on it (\d+) ms of the last second, for (\d+) s")
-STREAM_LEVELS = re.compile(r"card memory: streamed textures (\d+) levels? below the title's choice")
+# The player's setting, or what the layer took off by itself once the card was full.
+STREAM_LEVELS = re.compile(r"[Ss]treamed textures (?:are now )?(\d+) levels? below the title's choice")
 SHOWN = re.compile(
     r"frame generation: (?:pictures shown|shown pictures \(generated and the title's own, not title fps\)) "
     r"([\d.]+) a second; between them shortest ([\d.]+) ms, "
@@ -76,7 +77,8 @@ SHOWN = re.compile(
     r"(?: \([\d.]+%\))?, (\d+) over 25 ms(?: \([\d.]+%\), \d+ pauses of 250 ms or more left out)?; "
     r"(\d+) of the title's own shown late, (?:(\d+) title pictures let go(?: in catch-up)?; )?"
     r"(\d+) generated let go")
-FG_ON = re.compile(r"(MVFG|FSR|DLSS) frame generation: on(?:, (\d+) generated to each frame of the title \((\d+)x\))?")
+FG_ON = re.compile(r"(MVFG|FSR|DLSS|HelixSR) frame generation: on"
+                   r"(?:, \d+ generated to each frame of the title(?: at the most)? \(([^)]+)\))?")
 ADAPTER = re.compile(r"selected high-performance adapter adapter=(.+?) vendor=(0x[0-9a-fA-F]+) vram_mb=(\d+)")
 SWAPCHAIN = re.compile(r"swap chain: presenting to a window width=(\d+) height=(\d+)")
 UPSCALER = re.compile(r"upscaler: the title made its .*? context upscaler=\"([^\"]+)\" .*?max_render=(\d+x\d+) max_upscale=(\d+x\d+)")
@@ -90,7 +92,9 @@ DESCRIPTOR = re.compile(
     r"descriptor tables bound by offset \(LARP_TABLE_DIRECT\), per frame: (\d+) binds .*?; "
     r"lists published (\d+), again (\d+)")
 AUDIO = re.compile(r"dry blocks (\d+); opus")
-LOD = re.compile(r"settings: object detail distance put back to ([\d.]+) \(the title's LOD start-up stored ([\d.]+)\)")
+LOD = re.compile(
+    r"settings: object detail distance put back to ([\d.]+)(?:, as \w+ asks)? "
+    r"\(the title(?:'s LOD start-up| had) stored ([\d.]+)\)")
 
 # ---------------------------------------------------------------- anonymise
 
@@ -265,6 +269,8 @@ def parse_log(lines):
                 "shared": int(m[4]), "layer": int(m[5]), "pools": pools, "at": at,
             })
             continue
+        if m := STREAM_LEVELS.search(line):
+            ctx["stream_levels_below"] = max(ctx.get("stream_levels_below", 0), int(m[1]))
         if m := CARD_FULL.search(line):
             log["full_events"].append({"used": int(m[1]), "budget": int(m[2]),
                                        "seconds": int(m[3]), "at": at})
@@ -293,8 +299,6 @@ def parse_log(lines):
             continue
         if m := AUDIO.search(line):
             log["audio_dry"].append(int(m[1]))
-        if m := STREAM_LEVELS.search(line):
-            ctx["stream_levels_below"] = max(ctx.get("stream_levels_below", 0), int(m[1]))
         if m := ADAPTER.search(line):
             ctx["adapter"] = m[1].strip()
             ctx["vram_mb"] = int(m[3])
@@ -309,7 +313,7 @@ def parse_log(lines):
             ctx["render_size"] = m[1]
             ctx["upscale_size"] = m[2]
         if m := FG_ON.search(line):
-            ctx["frame_generation"] = m[1] + (f" {m[3]}x" if m[3] else "")
+            ctx["frame_generation"] = m[1] + (f" {m[2]}" if m[2] else "")
         if m := QUEUED.search(line):
             log["queued_listed"] = int(m[2])
         if m := HOLD.search(line):
