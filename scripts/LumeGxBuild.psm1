@@ -91,6 +91,16 @@ function Get-PinnedToolchain {
     return $result
 }
 
+function Get-CargoTargetDir {
+    # Where cargo puts its output: CARGO_TARGET_DIR if set, else <repo>\target.
+    # The build runs cargo from the repository root, so a relative
+    # CARGO_TARGET_DIR counts from there, not from the caller's folder.
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+    $dir = $env:CARGO_TARGET_DIR
+    if (-not $dir) { $dir = 'target' }
+    return [IO.Path]::GetFullPath([IO.Path]::Combine($RepoRoot, $dir))
+}
+
 function Find-VisualStudio {
     # Locate a VS install with the x64 C++ tools. Prefers Microsoft's
     # vswhere.exe (shipped with the VS installer); falls back to scanning
@@ -419,7 +429,7 @@ function Test-LumeGxPrerequisites {
 
     # --- Disk space (warning only) ------------------------------------------
     try {
-        $driveRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($RepoRoot))
+        $driveRoot = [IO.Path]::GetPathRoot((Get-CargoTargetDir $RepoRoot))
         $drive = New-Object IO.DriveInfo($driveRoot)
         $freeGb = [math]::Round($drive.AvailableFreeSpace / 1GB, 1)
         if ($freeGb -lt 10) {
@@ -518,6 +528,7 @@ Export-ModuleMember -Function @(
     'Get-ToolPath',
     'Invoke-Capture',
     'Get-PinnedToolchain',
+    'Get-CargoTargetDir',
     'Find-VisualStudio',
     'Find-MsvcTool',
     'Find-WindowsSdk',
