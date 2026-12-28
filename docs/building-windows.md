@@ -61,9 +61,12 @@ Interactively, you are asked once, with both items listed. To consent up
 front (CI, scripts), pass `-AllowDownloads` (or `-Yes`). To forbid
 downloads entirely, pass `-Offline`: cargo gets `--offline`, and a
 missing pinned toolchain is a hard error with the one-time install
-command printed. In a non-interactive shell with neither flag, the script
-stops with exit code `4` rather than downloading silently or hanging on
-an invisible prompt.
+command printed. rustup is held back too (`RUSTUP_AUTO_INSTALL=0`, which
+needs rustup 1.28.1 or later), during the check and in `-Offline` builds:
+left alone, it fetches whatever `rust-toolchain.toml` names and is not
+installed yet, even for `rustup toolchain list`. In a non-interactive
+shell with neither flag, the script stops with exit code `4` rather than
+downloading silently or hanging on an invisible prompt.
 
 The only code the build script runs besides cargo/rustup is Visual
 Studio's own `vcvars64.bat` from your installed copy (located via

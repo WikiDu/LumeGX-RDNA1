@@ -270,11 +270,16 @@ try {
     Write-Host ("Running: cargo {0}" -f ($cargoArgs -join ' '))
     Write-Host '(First build compiles the whole workspace; this can take a while.)'
     Push-Location $RepoRoot
+    $previousAutoInstall = $env:RUSTUP_AUTO_INSTALL
     try {
+        # cargo's --offline does not reach rustup, which would still fetch
+        # missing rust-toolchain.toml components (rustfmt, clippy).
+        if ($Offline) { $env:RUSTUP_AUTO_INSTALL = '0' }
         & $cargo @cargoArgs
         $buildExit = $LASTEXITCODE
     }
     finally {
+        $env:RUSTUP_AUTO_INSTALL = $previousAutoInstall
         Pop-Location
     }
     if ($buildExit -ne 0) {
