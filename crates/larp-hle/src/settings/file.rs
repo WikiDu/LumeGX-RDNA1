@@ -29,7 +29,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 
 /// A `key = value` line's inline comment, from its `;` or `#` on (what
 /// [`entry`] leaves out of the value), trailing spaces left out.
-fn inline_comment(line: &str) -> Option<&str> {
+pub(crate) fn inline_comment(line: &str) -> Option<&str> {
     let (_, value) = line.split_once('=')?;
     let at = value.find([';', '#'])?;
     Some(value[at..].trim_end())

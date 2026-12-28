@@ -40,6 +40,7 @@ pub use menu::{
     input_with_state, is_open,
 };
 #[cfg(test)]
+pub(crate) use file::inline_comment;
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
 
 /// An option's value: one of its choices, or `None`, the title's own (the

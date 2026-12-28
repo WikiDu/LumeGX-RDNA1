@@ -9,6 +9,7 @@
 use std::sync::Mutex;
 
 use super::State;
+use super::file::inline_comment;
 use super::menu;
 use crate::modules::gameinput::mouse;
 
@@ -169,7 +170,10 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
             if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
                 found = true;
                 let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
-                format!("{bom}{key} = {to}")
+                match inline_comment(l) {
+                    Some(comment) => format!("{bom}{key} = {to} {comment}"),
+                    None => format!("{bom}{key} = {to}"),
+                }
             } else {
                 l.to_owned()
             }
@@ -656,6 +660,19 @@ mod tests {
         let after = std::fs::read_to_string(&path).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
+    }
+
+    /// The player's note behind a value stays, as in settings.ini.
+    #[test]
+    fn a_toggle_keeps_the_comment_of_its_line() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-note-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "invert_y = 0 ; as in the old game\r\njump = E\r\n").expect("the file written");
+        set_controls_value_at(&path, "invert_y", "1").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "invert_y = 1 ; as in the old game\r\njump = E\r\n");
     }
 
     /// A missing controls.ini is made with the one line; one that is there
