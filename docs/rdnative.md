@@ -28,6 +28,8 @@ It needs version 0.9.11 or later. A newer version is only named on the page; **U
 
 - **Off:** the same switch. The next start runs on AMD's driver. After a crash with it, the launcher's message has a button for that too.
 - **After a lost graphics card** it is off by itself. Restart the PC (Restart, not Shut down) before you play again.
+- **After two failed starts in a row** (the graphics card lost, or the game ended within its first minute, also when you close it
+  by force) it turns itself off too. Turning it on again clears the count and checks the PC anew.
 - **Remove** deletes its files, settings, logs and shaders, also those in `%LOCALAPPDATA%\RDNative` and `%ProgramData%\RDNative\cache`.
 
 Its three DLLs lie beside `larp.exe` only while its check or the game runs. If a `d3d12.dll`, `dxgi.dll` or `d3d11.dll` of

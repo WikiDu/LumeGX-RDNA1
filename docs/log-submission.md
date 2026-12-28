@@ -51,7 +51,7 @@ Not in the zip, so add them yourself when they apply:
   is under **Tools → Updates** ("Installed: v…") and in the `VERSION` file
   in your LumeGX folder. If you built from source, give the commit instead.
 - **F10 settings export** (optional but helpful): **Tools → F10 settings →
-  Export...**, or in game **F10 → Display → Export settings**. Attach the
+  Export...**, or in game **F10 → More → Export settings**. Attach the
   `.ini` it makes. It leaves out folder paths and memory budgets.
 
 Do **not** send game files, your saves, the whole `cache\` folder, or the

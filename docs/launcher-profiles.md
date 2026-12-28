@@ -32,7 +32,7 @@ others, back to `default`. An option changed in F10 since is the player's and is
 | Upscaler mode | Performance | Balanced | Native |
 | FSR version | newest | newest | newest |
 | Sharpening | 0.4 | 0.2 | 0.2 |
-| Frame-rate cap | 60 | 40 | 60 |
+| Frame-rate cap | 60 | 60 | 60 |
 | Textures | 1 level down | full | full |
 | Streaming budget | auto | auto | auto |
 | World detail (LOD) | default | default | default |
