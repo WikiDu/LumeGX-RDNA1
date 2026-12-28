@@ -3126,8 +3126,10 @@ fn apply_driving_overrides(
         *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
         *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+        // (A trigger on another mouse button, `shoot_key = Mouse4`, is that button here too.)
+        let trigger = |vk: u8| if matches!(vk, 0x01 | 0x02) { 0.0 } else { on_any(&[vk]) };
+        *left_trigger = trigger(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+        *right_trigger = trigger(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
@@ -4190,6 +4192,23 @@ mod tests {
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
         apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
+    }
+
+    /// `shoot_key = Mouse4`, the example of controls.example.ini: gas at the wheel as RT on foot.
+    /// LMB and RMB keep what they do there, also where a trigger names them.
+    #[test]
+    fn a_trigger_on_a_side_button_works_at_the_wheel() {
+        let drive = |ini: &str, mb: u32| {
+            let cfg = build_bindings(&parse_ini_text(ini));
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, &[], mb, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            (buttons, lt, rt)
+        };
+        assert_eq!(drive("shoot_key = Mouse4\n", MB_X1), (0, 0.0, 1.0));
+        assert_eq!(drive("aim_key = Mouse5\n", MB_X2), (0, 1.0, 0.0));
+        assert_eq!(drive("aim_key = Mouse3\n", MB_MIDDLE), (0, 1.0, 0.0));
+        let both = "shoot_key = Mouse1\naim_key = Mouse2\n";
+        assert_eq!(drive(both, MB_LEFT | MB_RIGHT), (RIGHT_SHOULDER, 0.0, 0.0));
     }
 
     #[test]
