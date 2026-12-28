@@ -51,12 +51,18 @@ function Get-ToolPath {
 function Invoke-Capture {
     # Run a native tool and capture combined output without letting its
     # stderr terminate the script (Windows PowerShell 5.1 + EAP=Stop trap).
+    #
+    # RUSTUP_AUTO_INSTALL=0 for the duration of the call: inside the repo,
+    # rustup would otherwise fetch whatever rust-toolchain.toml names and
+    # is not installed yet, even for `rustup toolchain list`.
     param(
         [Parameter(Mandatory = $true)][string]$Exe,
         [string[]]$Arguments = @()
     )
     $previous = $ErrorActionPreference
+    $previousAutoInstall = $env:RUSTUP_AUTO_INSTALL
     $ErrorActionPreference = 'Continue'
+    $env:RUSTUP_AUTO_INSTALL = '0'
     try {
         $lines = @(& $Exe @Arguments 2>&1 | ForEach-Object { "$_" })
         $code = $LASTEXITCODE
@@ -70,6 +76,7 @@ function Invoke-Capture {
         return [PSCustomObject]@{ ExitCode = -1; Output = "$($_.Exception.Message)" }
     }
     finally {
+        $env:RUSTUP_AUTO_INSTALL = $previousAutoInstall
         $ErrorActionPreference = $previous
     }
 }
