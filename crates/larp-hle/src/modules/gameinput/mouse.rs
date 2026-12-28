@@ -1048,7 +1048,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
 }
 
 /// Updates `key = value` inside an INI text in place while preserving comments,
-/// sections, and unrelated lines. Removes duplicate `aliases` so old alias keys
+/// sections, unrelated lines, and the comment behind the value. Removes duplicate `aliases` so old alias keys
 /// cannot shadow a newly edited value.
 fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> String {
     let matches_target = |k: &str| -> bool {
@@ -1066,7 +1066,10 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
             && matches_target(lhs.trim())
         {
             if !replaced {
-                out_lines.push(format!("{key} = {value}"));
+                out_lines.push(match crate::settings::inline_comment(raw_line) {
+                    Some(comment) => format!("{key} = {value} {comment}"),
+                    None => format!("{key} = {value}"),
+                });
                 replaced = true;
             }
             continue;
@@ -4093,6 +4096,16 @@ mod tests {
         let parsed = parse_ini_text(&updated);
         assert_eq!(parsed.get("sprint").map(String::as_str), Some("Ctrl"));
         assert!(!parsed.contains_key("a"));
+    }
+
+    /// As in settings.ini: a line changed from the menu keeps the player's note behind its value.
+    #[test]
+    fn upsert_ini_key_keeps_the_comment_of_the_line_it_changes() {
+        let raw = "sprint = Shift ; my run key\njump = Space # X\ncover = Q\n";
+        let updated = upsert_ini_key(&upsert_ini_key(raw, "sprint", &["a"], "Ctrl"), "jump", &["x"], "none");
+        assert_eq!(updated, "sprint = Ctrl ; my run key\njump = none # X\ncover = Q\n");
+        // Of an alias' line too, which takes the key's name.
+        assert_eq!(upsert_ini_key("a = Shift ; run\n", "sprint", &["a"], "Ctrl"), "sprint = Ctrl ; run\n");
     }
 
     #[test]
