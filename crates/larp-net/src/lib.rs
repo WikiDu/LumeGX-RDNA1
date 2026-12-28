@@ -248,45 +248,62 @@ pub fn download_until(url: &str, out: &Path, progress: impl FnMut(u64, Option<u6
 }
 
 /// `answer`'s body into `out`; more than `most` bytes are refused, and nothing of them is left.
-fn save_body(answer: &Answer, url: &str, out: &Path, most: u64, mut progress: impl FnMut(u64, Option<u64>), stop: &dyn Fn() -> bool) -> Result<()> {
+fn save_body(answer: &Answer, url: &str, out: &Path, most: u64, progress: impl FnMut(u64, Option<u64>), stop: &dyn Fn() -> bool) -> Result<()> {
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
     }
     let total = text_header(&answer.request, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|t| t.trim().parse::<u64>().ok());
-    ensure!(total.is_none_or(|t| t <= most), "{url} is larger than expected");
-    let part = part_of(out);
-    let mut file = std::io::BufWriter::new(std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?);
-    let mut buf = vec![0u8; 1 << 16];
-    let mut done = 0u64;
-    loop {
-        if stop() {
-            drop(file);
-            let _ = std::fs::remove_file(&part);
-            bail!("stopped");
-        }
+    let read = |buf: &mut [u8]| {
         let mut read = 0u32;
         // SAFETY: a request answered; a buffer of its length.
         if unsafe { WinHttpReadData(answer.request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) } == 0 {
-            drop(file);
-            let _ = std::fs::remove_file(&part);
             return Err(last_error(&format!("reading {url}")));
         }
-        if read == 0 {
-            break;
+        Ok(read as usize)
+    };
+    save_pieces(read, total, url, out, most, progress, stop)
+}
+
+/// What `read` gives (0 bytes: the end) into `out`, by way of `<out>.part`. That one is gone after any failure, a
+/// full disk's too, and a body that ends before the `total` its answer gave is one.
+fn save_pieces(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize>,
+    total: Option<u64>,
+    url: &str,
+    out: &Path,
+    most: u64,
+    mut progress: impl FnMut(u64, Option<u64>),
+    stop: &dyn Fn() -> bool,
+) -> Result<()> {
+    ensure!(total.is_none_or(|t| t <= most), "{url} is larger than expected");
+    let part = part_of(out);
+    let file = std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+    // (The file is closed when this returns: Windows removes and renames no open one.)
+    let mut write = |file: std::fs::File| -> Result<()> {
+        let mut file = std::io::BufWriter::new(file);
+        let mut buf = vec![0u8; 1 << 16];
+        let mut done = 0u64;
+        loop {
+            ensure!(!stop(), "stopped");
+            let n = read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            done += n as u64;
+            ensure!(done <= most, "{url} is larger than expected");
+            file.write_all(&buf[..n]).with_context(|| format!("writing {}", part.display()))?;
+            progress(done, total);
         }
-        done += u64::from(read);
-        if done > most {
-            drop(file);
-            let _ = std::fs::remove_file(&part);
-            bail!("{url} is larger than expected");
-        }
-        file.write_all(&buf[..read as usize])?;
-        progress(done, total);
+        ensure!(total.is_none_or(|t| t == done), "{url} ended after {done} of {} bytes", total.unwrap_or_default());
+        file.flush().with_context(|| format!("writing {}", part.display()))
+    };
+    let saved = write(file).and_then(|()| {
+        std::fs::rename(&part, out).with_context(|| format!("renaming {} to {}", part.display(), out.display()))
+    });
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&part);
     }
-    file.flush()?;
-    drop(file);
-    std::fs::rename(&part, out).with_context(|| format!("renaming {} to {}", part.display(), out.display()))?;
-    Ok(())
+    saved
 }
 
 /// The small text at `url` (a checksum file, a release's JSON).
@@ -509,6 +526,53 @@ mod tests {
         let out = std::env::temp_dir().join("larp-net-never-made");
         assert!(download_from("https://127.0.0.1/x", &out, &hosts, 10, |_, _| {}).unwrap_err().to_string().contains("not taken"));
         assert!(!out.exists());
+    }
+
+    /// [`save_pieces`] of a body of `pieces`, of which the answer said `total` bytes, at most 10 taken.
+    fn save(pieces: &[&[u8]], total: Option<u64>, out: &Path, stop: bool) -> Result<()> {
+        let mut pieces = pieces.iter();
+        let read = |buf: &mut [u8]| {
+            let piece = pieces.next().copied().unwrap_or_default();
+            buf[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        };
+        save_pieces(read, total, "https://example.org/x", out, 10, |_, _| {}, &|| stop)
+    }
+
+    #[test]
+    fn a_download_is_whole_or_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("larp-net-pieces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let left = || std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        let out = dir.join("a.zip");
+
+        for (pieces, total, stop, why) in [
+            (&[&b"abc"[..], b"de"][..], Some(6), false, "ended after 5 of 6 bytes"),
+            (&[b"abcdef", b"ghijk"], None, false, "larger than expected"),
+            (&[b"abc"], Some(11), false, "larger than expected"),
+            (&[b"abc"], Some(3), true, "stopped"),
+        ] {
+            let e = save(pieces, total, &out, stop).unwrap_err();
+            assert!(e.to_string().contains(why), "{why}: {e}");
+            assert!(left().is_empty(), "{why}: {:?}", left());
+        }
+
+        for total in [Some(5), None] {
+            save(&[b"abc", b"de"], total, &out, false).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), b"abcde");
+            assert_eq!(left(), ["a.zip"]);
+        }
+        // One that fails leaves the file there was.
+        save(&[b"xy"], Some(5), &out, false).unwrap_err();
+        assert_eq!((std::fs::read(&out).unwrap(), left()), (b"abcde".to_vec(), vec!["a.zip".to_owned()]));
+
+        // Not to be put in its place: a folder has that name.
+        let folder = dir.join("b.zip");
+        std::fs::create_dir(&folder).unwrap();
+        save(&[b"abc"], Some(3), &folder, false).unwrap_err();
+        assert!(!part_of(&folder).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
