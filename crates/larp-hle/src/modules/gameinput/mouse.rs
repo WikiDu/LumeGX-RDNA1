@@ -2285,6 +2285,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    NoPointer(usize),
 }
 
 #[cfg(all(windows, test))]
@@ -2348,6 +2349,17 @@ fn os_show_cursor() {
         return;
     }
     super::rawmouse::show(true);
+}
+
+/// Takes the pointer's shape away where it is over `hwnd`'s picture, until something sets another.
+/// (Elsewhere it is another window's; Windows asks for it when it comes back.) On its thread.
+#[cfg(windows)]
+fn os_no_pointer(hwnd: windows_sys::Win32::Foundation::HWND) {
+    #[cfg(test)]
+    if with_mock_os(|mock| mock.ops.push(MockOsOp::NoPointer(hwnd as usize))).is_some() {
+        return;
+    }
+    super::rawmouse::no_pointer(hwnd);
 }
 
 #[cfg(windows)]
@@ -2476,6 +2488,11 @@ fn free_for(target: usize, on_map: bool) -> Option<Free> {
     }
 }
 
+/// The window whose picture has no pointer over it because a pad plays there ([`Free::Pad`]); 0: none.
+/// The mouse is let go in the middle of the picture, and one at rest gets no `WM_SETCURSOR`.
+#[cfg(windows)]
+static POINTER_GONE: AtomicUsize = AtomicUsize::new(0);
+
 /// Takes the mouse for `hwnd` or lets it go, as things stand ([`free_for`]). At each message.
 #[cfg(windows)]
 fn settle(hwnd: windows_sys::Win32::Foundation::HWND, on_map: bool) -> Option<Free> {
@@ -2501,7 +2518,8 @@ fn settle(hwnd: windows_sys::Win32::Foundation::HWND, on_map: bool) -> Option<Fr
 
 /// Once a poll: where the mouse should be taken or let go and no message has done it (the window
 /// was in front from the start, the map or the menu closed), the window is woken, whose thread
-/// alone may do it. Why the mouse is free now.
+/// alone may do it. Likewise where a pad plays and the pointer is still there ([`POINTER_GONE`]).
+/// Why the mouse is free now.
 #[cfg(windows)]
 pub(super) fn look() -> Option<Free> {
     const AGAIN_US: u64 = 50_000;
@@ -2511,7 +2529,11 @@ pub(super) fn look() -> Option<Free> {
     if owns_capture(owner) {
         super::rawmouse::look(owner as windows_sys::Win32::Foundation::HWND);
     }
-    if target != 0 && free.is_none() != owns_capture(target) {
+    if free != Some(Free::Pad) {
+        POINTER_GONE.store(0, Ordering::Relaxed);
+    }
+    let pointer = free == Some(Free::Pad) && POINTER_GONE.load(Ordering::Relaxed) != target;
+    if target != 0 && (pointer || free.is_none() != owns_capture(target)) {
         let now = super::now();
         if now.saturating_sub(WOKEN.load(Ordering::Relaxed)) >= AGAIN_US {
             WOKEN.store(now, Ordering::Relaxed);
@@ -2711,6 +2733,17 @@ pub fn handle_window_message(
     let gone = matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY);
     let free = if gone { Some(Free::NotInFront) } else { settle(hwnd, on_map) };
     super::rawmouse::came(hwnd, message, free.filter(|_| !owns_capture(target)));
+    if free == Some(Free::Pad) {
+        let asked = should_hide_pad_cursor(message, lparam, true);
+        if POINTER_GONE.swap(target, Ordering::Relaxed) != target || asked {
+            os_no_pointer(hwnd);
+        }
+        if asked {
+            return true;
+        }
+    } else {
+        let _ = POINTER_GONE.compare_exchange(target, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
     if on_map
         && to_map(crate::mapmouse::wheel_only(), message)
         && owns_window_focus(capture_hwnd(), mouse_hwnd(), target)
@@ -4682,6 +4715,7 @@ mod tests {
             WINDOW_MOVES.store(false, Ordering::Relaxed);
             LOST_AT.store(0, Ordering::Relaxed);
             WOKEN.store(0, Ordering::Relaxed);
+            POINTER_GONE.store(0, Ordering::Relaxed);
             // (The clock starts with the process: in its first 50 ms `look` would take that 0 for a wake just now.)
             while super::super::now() < 50_000 {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4881,6 +4915,66 @@ mod tests {
         assert!(!mouse_captured());
         send(wm::WM_KEYDOWN, 0x75, 0);
         assert!(owns_capture(HWND));
+        super::super::keys_used();
+    }
+
+    /// Issue #237: the pointer the mouse gets back for a pad's sake stands over the picture, and only
+    /// a motion of the mouse has Windows ask for its shape.
+    #[cfg(windows)]
+    #[test]
+    fn no_pointer_stands_over_the_picture_while_a_pad_plays() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const HWND: usize = 0x7301;
+        let hwnd = HWND as windows_sys::Win32::Foundation::HWND;
+        let pad = super::super::PadState { buttons: A, ..Default::default() };
+        let send = |message, lparam| handle_window_message(hwnd, message, 0, lparam);
+        let gone = || MockOsGuard::take_ops().contains(&MockOsOp::NoPointer(HWND));
+        let (picture, title_bar) = (wm::HTCLIENT as isize, wm::HTCAPTION as isize);
+
+        to_front(hwnd);
+        assert!(!send(wm::WM_SETCURSOR, picture));
+        assert!(!gone(), "the captured mouse has none in any case");
+        // Let go for the pad: gone at once, and again when the mouse moves over the picture.
+        super::super::pad_seen(&pad);
+        send(wm::WM_NULL, 0);
+        assert!(!mouse_captured());
+        assert!(gone());
+        send(wm::WM_NULL, 0);
+        assert!(!gone(), "once is enough");
+        assert!(send(wm::WM_SETCURSOR, picture));
+        assert!(gone());
+        assert!(!send(wm::WM_SETCURSOR, title_bar));
+        assert!(!gone());
+        // The F10 menu has it, and closes without a message: the poll wakes the window's thread.
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!send(wm::WM_SETCURSOR, picture));
+        assert!(!gone());
+        crate::settings::set_menu_open_for_test(false);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(look(), Some(Free::Pad));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(HWND)]);
+        send(wm::WM_NULL, 0);
+        assert!(gone());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(look(), Some(Free::Pad));
+        assert!(MockOsGuard::take_ops().is_empty(), "woken once");
+        // Another program's window in front: the pointer is its own.
+        to_back(hwnd);
+        assert!(!send(wm::WM_SETCURSOR, picture));
+        assert!(!gone());
+        // Taken by a click and let go with F6, it is there.
+        MockOsGuard::set(|mock| mock.front = HWND);
+        send(wm::WM_SETFOCUS, 0);
+        assert!(send(wm::WM_LBUTTONDOWN, 0));
+        send(wm::WM_LBUTTONUP, 0);
+        assert!(owns_capture(HWND));
+        let _ = MockOsGuard::take_ops();
+        handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0);
+        assert!(!send(wm::WM_SETCURSOR, picture));
+        assert!(!gone(), "the player let it go");
         super::super::keys_used();
     }
 
