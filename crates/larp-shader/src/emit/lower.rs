@@ -13971,13 +13971,14 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit result outside a VGPR");
         };
         let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
-        let mut keep = true;
+        // SDWA: the word written, the other one kept (preserve), zero (pad) or, above the low
+        // word, its sign (sext; above the high word that adds nothing).
+        let (mut keep, mut sext) = (true, false);
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
                 (4, 2) => {}
                 (5, 2) => high = true,
+                (4, 1) => (keep, sext) = (false, true),
                 (4 | 6, _) => keep = false,
                 (5, _) => (high, keep) = (true, false),
                 _ => return Err("an SDWA destination of a 16-bit operation"),
@@ -13994,6 +13995,9 @@ impl<'a> Lower<'a> {
             let o = self.s.m.bin(c, Bin::And, old, low);
             let x = self.s.m.bin(c, Bin::Shl, x, k16);
             self.s.m.bin(c, Bin::Or, o, x)
+        } else if sext {
+            let x = self.s.m.bin(c, Bin::Shl, x, k16);
+            self.s.m.bin(c, Bin::AShr, x, k16)
         } else {
             let keep = self.s.m.i32(0xFFFF_0000);
             let o = self.s.m.bin(c, Bin::And, old, keep);
