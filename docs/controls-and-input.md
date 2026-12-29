@@ -11,7 +11,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
 - Every key press, click and wheel notch reaches the game as a press of its own, up to 8 of a button, however short it is and however long a frame takes, for up to a second; in menus and with either keyboard layout too. This does not change key bindings, extend mouse movement or generate repeated presses.
-- **The game has the mouse without a click** while its window is in front, after the shaders are made. In `auto`, once you use a controller the mouse is free again, until you press a key or click in the picture; after a click it stays the game's, controller or not.
+- **The game has the mouse without a click** while its window is in front, after the shaders are made. In `auto`, once you use a controller the mouse is free again, with no pointer over the picture, until you press a key or click in the picture; after a click it stays the game's, controller or not.
 - **Release mouse:** Press **`F6`** (again, or a click, takes it back), **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 - **`F5`: on-foot keys in vehicles.** For a seat in which the game expects the keys you use on foot. While it is on, keyboard driving and the flight keys are off, so **`W` and `S` do not drive**; press `F5` again to drive. A notice at the right edge says which it is. It is off at every start.
 

@@ -559,6 +559,18 @@ pub(crate) fn show(shown: bool) {
     }
 }
 
+/// No pointer over `hwnd`'s picture, if it is there now.
+pub(super) fn no_pointer(hwnd: HWND) {
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: plain calls with local values, on the window's thread.
+    unsafe {
+        let over = wm::GetCursorPos(&mut at) != 0 && wm::WindowFromPoint(at) == hwnd;
+        if over && client(hwnd).is_some_and(|c| (c.left..c.right).contains(&at.x) && (c.top..c.bottom).contains(&at.y)) {
+            wm::SetCursor(std::ptr::null_mut());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
