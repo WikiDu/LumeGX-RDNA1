@@ -75,7 +75,9 @@ cbuffer Record : register(b0) {
     // the ring's start (empty for the others): it runs after the batch,
     // alone in the ring. In a
     // batched record `spare` is its index k; its place is also written to
-    // alloc[PLACES + k] for the place view.
+    // alloc[PLACES + k] for the place view. Bit 13, with bit 6: behind it are
+    // the words where its programs say how much of its records is seen
+    // (`seen_from`).
     uint rb;
     uint ring_lo;
     uint ring_hi;
@@ -137,6 +139,24 @@ groupshared uint room_sums[8];
 groupshared uint room_at;
 groupshared uint room_whole;
 groupshared uint spots[64];
+// The words behind a record's place, for `n` groups of `full` vertices: a
+// draw's four, of which its programs raise the first two, then `full`, `n`
+// and the live triangles its programs count. With COUNT_SEEN, what they say
+// of the record that had the place before is added up first, in budget words
+// 5 to 7.
+void seen_from(uint sp, uint full, uint n) {
+    uint at = PLACES + sp;
+#ifdef COUNT_SEEN
+    if (alloc[at + 6u] != 0u) {
+        uint noted;
+        InterlockedAdd(budget[5], alloc[at + 5u] / 3u * alloc[at + 6u], noted);
+        InterlockedAdd(budget[6], alloc[at + 1u] / 3u * alloc[at + 2u], noted);
+        InterlockedAdd(budget[7], alloc[at + 7u], noted);
+    }
+#endif
+    alloc[at + 1u] = 0u; alloc[at + 2u] = 0u; alloc[at + 3u] = 0u; alloc[at + 4u] = 0u;
+    alloc[at + 5u] = full; alloc[at + 6u] = n; alloc[at + 7u] = 0u;
+}
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -491,6 +511,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // every record): as nothing.
         if (batched && id.x < records) {
             alloc[PLACES + sp] = 0u;
+            if ((has_count & 8192u) != 0) seen_from(sp, 0u, 0u);
             uint b = id.x * BATCH_WORDS;
             dst_args[b] = ring_lo; dst_args[b + 1u] = ring_hi; dst_args[b + 2u] = 0u; dst_args[b + 3u] = 0u; dst_args[b + 4u] = 0u;
             dst_args[b + 5u] = ring_lo; dst_args[b + 6u] = ring_hi; dst_args[b + 7u] = cn; dst_args[b + 8u] = 0u;
@@ -552,6 +573,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint lo = ring_lo + room_spot * ROOM;
             uint hi = ring_hi + (lo < ring_lo ? 1u : 0u);
             alloc[PLACES + sp] = lo - ring_lo;
+            if ((has_count & 8192u) != 0) seen_from(sp, cn, n);
             uint b = id.x * BATCH_WORDS;
             dst_args[b] = lo; dst_args[b + 1u] = hi; dst_args[b + 2u] = n; dst_args[b + 3u] = 1u; dst_args[b + 4u] = 1u;
             dst_args[b + 5u] = lo; dst_args[b + 6u] = hi; dst_args[b + 7u] = cn; dst_args[b + 8u] = n;
@@ -639,6 +661,8 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
         source.push_str("#define RECORD_STATS 1\n");
     } else if crate::pieces::fullest::mode() == crate::pieces::fullest::Mode::Check {
         source.push_str("#define COUNT_CORNERS 1\n");
+    } else if crate::meshrecords::seen::counted() {
+        source.push_str("#define COUNT_SEEN 1\n");
     }
     if std::env::var("LARP_CLAMP_PARTIALS").as_deref() != Ok("0") {
         source.push_str("#define FAST_FOLDED 1\n");
@@ -1326,8 +1350,39 @@ fn own_words() -> usize {
     if crate::meshrecords::early_made() { OWN_PAIRS * 2 * own_places() } else { 0 }
 }
 
+/// With `LARP_MESH_SEEN` (`crate::meshrecords::seen`) a place is the first of so many words, and all of
+/// them lie after [`PLACE_BYTES`]: first the one that is always 0, then by place index.
+const SEEN_WORDS: usize = larp_shader::emit::SEEN_BYTES as usize / 4;
+
 fn place_bytes() -> u64 {
-    PLACE_BYTES + 4 * own_words() as u64
+    let words = if crate::meshrecords::seen::made() { SEEN_WORDS * (1 + PLACE_WORDS + own_words()) } else { own_words() };
+    PLACE_BYTES + 4 * words as u64
+}
+
+/// The word of the buffer that holds record `k`'s place, or one that is always 0.
+fn place_word(k: Option<usize>) -> usize {
+    let k = k.map(place_index);
+    if !crate::meshrecords::seen::made() {
+        return k.map_or(PLACES as usize - 1, |k| PLACES as usize + k);
+    }
+    let n = k.map_or(0, |k| 1 + if k >= OWN_FROM { PLACE_WORDS + k - OWN_FROM } else { k });
+    PLACE_BYTES as usize / 4 + n * SEEN_WORDS
+}
+
+/// Where the clamp writes record `k`'s place, counted from [`PLACES`].
+fn place_told(k: usize) -> u32 {
+    (place_word(Some(k)) - PLACES as usize) as u32
+}
+
+/// The bit that tells the clamp of the words behind a place.
+fn seen_how() -> u32 {
+    if crate::meshrecords::seen::made() { RECORDS_SEEN } else { 0 }
+}
+
+/// Where a draw of record `k` finds the arguments its compute pass wrote (`crate::meshrecords::seen`).
+pub(crate) fn seen_draw(k: usize) -> Option<(&'static ID3D12Resource, u64)> {
+    let (buffer, _) = place_words()?;
+    crate::meshrecords::seen::made().then(|| (buffer, 4 * place_word(Some(k)) as u64 + u64::from(larp_shader::emit::SEEN_DRAW_AT)))
 }
 
 /// Place index `k`, inside the buffer.
@@ -1337,8 +1392,7 @@ fn place_index(k: usize) -> usize {
 
 /// Address of record `k`'s place word, or of a word that is always 0.
 pub(crate) fn mesh_place(k: Option<usize>) -> Option<u64> {
-    let word = k.map_or(PLACES - 1, |k| PLACES + place_index(k) as u64);
-    alloc_gpu().map(|a| a + 4 * word)
+    alloc_gpu().map(|a| a + 4 * place_word(k) as u64)
 }
 
 fn alloc_gpu() -> Option<u64> {
@@ -1483,10 +1537,10 @@ pub(crate) fn mesh_records_batch_args(
         ring as u32,
         (ring >> 32) as u32,
         ring_bytes.min(u64::from(u32::MAX)) as u32,
-        place_index(k) as u32,
+        place_told(k),
         pair.word,
     ];
-    let how = RECORDS | RECORDS_BATCHED | pair.how() | if again { RECORDS_AGAIN } else { 0 };
+    let how = RECORDS | RECORDS_BATCHED | pair.how() | seen_how() | if again { RECORDS_AGAIN } else { 0 };
     record_clamp_at(c, &list.list(), (&dst, at), budget, src, count, spec, how, words)
         .then_some((dst, at, at + BATCH_RECORD_BYTES))
 }
@@ -1641,7 +1695,7 @@ pub(crate) fn mesh_batch_clamps<'a>(
                 args_off,
                 count_off,
                 u32::from(has),
-                place_index(it.k) as u32,
+                place_told(it.k),
                 it.sizes.0.min(most_record_groups()),
                 it.fullest.map_or(it.sizes.1, |(corners, _)| corners),
                 it.sizes.2,
@@ -1660,7 +1714,7 @@ pub(crate) fn mesh_batch_clamps<'a>(
             first.stride,
             n as u32,
             0,
-            RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | pair.how() | if again { RECORDS_AGAIN } else { 0 },
+            RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | pair.how() | seen_how() | if again { RECORDS_AGAIN } else { 0 },
             0,
             first.sizes.0.min(most_record_groups()),
             first.sizes.1,
@@ -1703,6 +1757,8 @@ const RECORDS_FOLDED: u32 = 512;
 const RECORDS_AGAIN: u32 = 1024;
 /// With [`RECORDS_BATCHED`]: the second batch of its pair ([`Pair::second`]).
 const SECOND_OF_PAIR: u32 = 2048;
+/// With [`RECORDS_BATCHED`]: words behind each place ([`SEEN_WORDS`]) are set for its programs.
+const RECORDS_SEEN: u32 = 8192;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -2201,10 +2257,17 @@ mod tests {
     /// The clamp is compiled at run time, so check it here.
     #[test]
     fn the_clamp_compiles() {
+        // (As it is, and as `LARP_MESH_SEEN=turns` has it.)
+        for before in ["", "#define COUNT_SEEN 1\n#define FAST_FOLDED 1\n"] {
+            compiles(&format!("{before}{SOURCE}"));
+        }
+    }
+
+    fn compiles(source: &str) {
         let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
         // SAFETY: the source and names live through the call; the out pointers are ours.
         let r = unsafe {
-            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("clamp"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
+            D3DCompile(source.as_ptr().cast(), source.len(), s!("clamp"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
         };
         if r.is_err() {
             // SAFETY: the blob's own bytes.
@@ -2447,7 +2510,7 @@ mod tests {
                 for k in from..from + MOST_OWN {
                     assert!(taken.insert(k) && place_index(k) == k, "{n}");
                     assert!(PLACES as usize + k >= COUNTERS_AT + 4 * PAIR_COUNTERS as usize, "{n}");
-                    assert!((PLACES as usize + k + 1) * 4 <= place_bytes() as usize, "{n}");
+                    assert!((place_word(Some(k)) + SEEN_WORDS) * 4 <= place_bytes() as usize, "{n}");
                 }
             }
             assert_eq!(Pair::numbered(n).own_places(), Pair::numbered(n + OWN_PAIRS as u32).own_places());

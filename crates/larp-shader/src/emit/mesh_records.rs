@@ -61,8 +61,58 @@ pub const SLOT_MESH_RECORDS: u8 = 247;
 pub const SLOT_MESH_INDICES: u8 = 246;
 
 /// Root UAV whose first dword is the byte offset of the dispatch's records in the records buffer.
-/// Lets batched executions run without a root argument.
+/// Lets batched executions run without a root argument. With [`mesh_seen`] the words behind it take what the
+/// compute program says of its records.
 pub const SLOT_MESH_PLACE: u8 = 245;
+
+/// Bytes from one place to the next where the compute programs also say what of their records is seen
+/// ([`mesh_seen`]): the place, then the four words of the draw that reads the records (vertices,
+/// groups, first vertex, first group), then two of the host's and the live triangles.
+pub const SEEN_BYTES: u32 = 32;
+/// Where in those the draw's words are: vertices a group, then groups.
+pub const SEEN_DRAW_AT: u32 = 4;
+/// Where the count of live triangles is ([`Seen::Counted`]).
+pub const SEEN_LIVE_AT: u32 = 28;
+
+/// Whether a mesh program run as a compute program says, behind its place word, how much of its
+/// records a draw needs (`LARP_MESH_SEEN`).
+///
+/// The draw of a dispatch launches three vertices for each triangle a group may have, in every
+/// group. A triangle its group culled, or never had, costs those three all the same: they read its
+/// indices and give no position. So each wave that keeps a triangle raises two words: the vertices up
+/// to its last live triangle, and the groups up to its own. A draw of so many vertices and groups
+/// leaves out no live triangle, and draws the others in the order and with the numbers they had.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Seen {
+    No,
+    /// `1`.
+    Told,
+    /// `turns`: and the live triangles are counted.
+    Counted,
+}
+
+fn seen_by(value: Option<&str>) -> Seen {
+    match value.map(str::trim) {
+        Some("1" | "on") => Seen::Told,
+        Some("turns") => Seen::Counted,
+        _ => Seen::No,
+    }
+}
+
+pub fn mesh_seen() -> Seen {
+    #[cfg(test)]
+    if let Some(seen) = TEST_SEEN.get() {
+        return seen;
+    }
+    static SEEN: std::sync::OnceLock<Seen> = std::sync::OnceLock::new();
+    *SEEN.get_or_init(|| seen_by(std::env::var("LARP_MESH_SEEN").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`mesh_seen`] on this thread, in place of the switch.
+    pub(crate) static TEST_SEEN: std::cell::Cell<Option<Seen>> = const { std::cell::Cell::new(None) };
+}
 
 /// `at` plus the records' place.
 pub(crate) fn place_added(s: &mut Shader, block: usize, at: V) -> V {
@@ -989,6 +1039,14 @@ mod tests {
         assert_eq!(l.record_bytes(), (4 + 64 + 64 * 7) * 4);
         let vs = mesh_records_vs(&l, None).unwrap();
         assert!(!vs.dxil.is_empty());
+    }
+
+    #[test]
+    fn the_switch_of_what_is_seen() {
+        assert_eq!([None, Some(""), Some("0"), Some("off")].map(seen_by), [Seen::No; 4]);
+        assert_eq!([Some("1"), Some(" on ")].map(seen_by), [Seen::Told; 2]);
+        assert_eq!(seen_by(Some("turns")), Seen::Counted);
+        assert!(SEEN_DRAW_AT + 16 <= SEEN_LIVE_AT && SEEN_LIVE_AT < SEEN_BYTES);
     }
 
     #[test]

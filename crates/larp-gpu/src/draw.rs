@@ -427,6 +427,8 @@ struct DeferredMesh {
     stride: u32,
     /// Fewer vertices a draw, by the mesh's fullest group ([`State::fullest`]).
     fullest: Option<(u32, crate::pieces::fullest::Number)>,
+    /// Its compute pass says how much of its records is seen (`crate::meshrecords::seen`).
+    says_seen: bool,
     /// Groups a part at most, vertices a draw, bytes a group.
     per_part: u32,
     corners: u32,
@@ -8202,6 +8204,7 @@ impl State {
             count: count.map(|(b, at)| (b.clone(), at)),
             stride,
             fullest: self.fullest(list, r),
+            says_seen: r.says_seen,
             per_part,
             corners: r.corners,
             rb: r.record_bytes,
@@ -8426,7 +8429,13 @@ impl State {
                 prev = Some(it);
             }
         }
-        crate::meshrecords::after_compute(list, buffer, None);
+        // (What a pass says lies behind its place word: only where it was given its own.)
+        let seen = plain.0.is_some() && plain.1.is_some() && crate::meshrecords::seen::now();
+        if seen {
+            crate::meshrecords::seen::after_compute(list, buffer);
+        } else {
+            crate::meshrecords::after_compute(list, buffer, None);
+        }
         lap(Step::F_AFTER);
         crate::cardzones::own(list, "layer: mesh records batch, draws");
         name_batch(list, &items, args, true);
@@ -8467,7 +8476,11 @@ impl State {
                     it.set_draw_pipeline(list, pso, prior);
                     mesh_zone(list, it, true);
                     note_batched(list, it, "draw");
-                    l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_WORDS_AT, None, 0);
+                    let (args, words) = (seen && it.says_seen)
+                        .then(|| crate::indirect::seen_draw(places_from + k))
+                        .flatten()
+                        .unwrap_or((res, *at + crate::indirect::BATCH_DRAW_WORDS_AT));
+                    l.ExecuteIndirect(signature, 1, args, words, None, 0);
                     prev = Some(it);
                     continue;
                 }

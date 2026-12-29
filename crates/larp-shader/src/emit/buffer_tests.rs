@@ -1804,6 +1804,189 @@ pub(super) mod gpu {
         handles
     }
 
+    /// A mesh program of 32 triangles run as records, whose odd lanes cull theirs, or all do.
+    fn half_culled_records(cull_all: bool) -> HostShader {
+        let mut words = vec![];
+        // v_mbcnt_lo_u32_b32 v0, -1, 0
+        words.extend([0xD765_0000, 193 | 128 << 9]);
+        // v_lshlrev_b32 v1, 31, v0 (or v_mov_b32 v1, 0x80000000); v_or_b32 v1, 0 | 1 << 10 | 2 << 20, v1
+        if cull_all {
+            words.extend([0x7E00_02FF | 1 << 17, 0x8000_0000]);
+        } else {
+            words.push(0x3400_0000 | 1 << 17 | (128 + 31));
+        }
+        words.extend([0x3800_00FF | 1 << 17 | 1 << 9, 1 << 10 | 2 << 20]);
+        // exp prim v1, off, off, off done
+        words.extend([0xF800_0000 | 1 << 11 | 20 << 4 | 1, 1]);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 32,
+                max_primitives: 32,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let shader = super::super::with_mesh_records(|| super::super::emit(&c, &native, &p, &st, &io, &res)).expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// What a mesh program run as records says of them (`LARP_MESH_SEEN`): its odd lanes cull their
+    /// primitive, so of 32 the last live one is number 30. The rest of the program is the same.
+    #[test]
+    fn a_records_program_says_how_much_of_them_is_seen() {
+        use super::super::mesh_records::{SEEN_DRAW_AT, SEEN_LIVE_AT, Seen, TEST_SEEN};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        const GROUP: u64 = 5;
+        // Every call of a lane that writes: its name and operands.
+        type Writes = Vec<(String, Vec<u64>)>;
+        let run = |seen: Seen, cull_all: bool| -> Vec<Writes> {
+            let writes: Rc<RefCell<Vec<Writes>>> = Rc::default();
+            let into = writes.clone();
+            TEST_SEEN.set(Some(seen));
+            super::super::path_tests::of_module(
+                move |m| {
+                    into.borrow_mut().clear();
+                    (0..32)
+                        .map(|lane| {
+                            let mine = RefCell::new(Vec::new());
+                            // (Each lane a wave of its own: what a wave operation takes is what it gives.)
+                            let end = m.trace(1, 100, &|name, args| {
+                                if name.starts_with("rawBufferStore") || name.starts_with("atomic") {
+                                    mine.borrow_mut().push((name.to_owned(), args.to_vec()));
+                                }
+                                match name {
+                                    "groupId.i32" => Some(GROUP),
+                                    "flattenedThreadIdInGroup.i32" => Some(lane),
+                                    "waveActiveOp.i32" | "waveReadLaneFirst.i32" => Some(args[0]),
+                                    // (The bound of each byte offset.)
+                                    "binary.i32" => Some(args[0].min(args[1])),
+                                    n if n.starts_with("rawBufferLoad") => Some(0),
+                                    _ => None,
+                                }
+                            });
+                            into.borrow_mut().push(mine.into_inner());
+                            end
+                        })
+                        .collect()
+                },
+                || _ = half_culled_records(cull_all),
+            );
+            TEST_SEEN.set(None);
+            writes.take()
+        };
+        let atomics = |lanes: &[Writes]| -> Vec<Vec<(u64, u64, u64)>> {
+            lanes.iter().map(|l| l.iter().filter(|w| w.0.starts_with("atomic")).map(|(_, a)| (a[1], a[2], a[5])).collect()).collect()
+        };
+        let stores = |lanes: &[Writes]| -> Vec<Writes> {
+            lanes.iter().map(|l| l.iter().filter(|w| w.0.starts_with("raw")).cloned().collect()).collect()
+        };
+        let plain = run(Seen::No, false);
+        assert_eq!(plain.len(), 32);
+        assert!(atomics(&plain).iter().all(Vec::is_empty), "off: nothing said");
+        let (add, umax) = (0, 7);
+        let (vertices, groups, live) = (u64::from(SEEN_DRAW_AT), u64::from(SEEN_DRAW_AT) + 4, u64::from(SEEN_LIVE_AT));
+        for seen in [Seen::Told, Seen::Counted] {
+            let lanes = run(seen, false);
+            for (lane, said) in atomics(&lanes).into_iter().enumerate() {
+                let mut expected = vec![];
+                if lane % 2 == 0 {
+                    expected.extend([(umax, vertices, 3 * (lane as u64 + 1)), (umax, groups, GROUP + 1)]);
+                    expected.extend((seen == Seen::Counted).then_some((add, live, 1)));
+                }
+                assert_eq!(said, expected, "{seen:?}, lane {lane}");
+            }
+            assert_eq!(stores(&lanes), stores(&plain), "the records are the same");
+            assert!(atomics(&run(seen, true)).iter().all(Vec::is_empty), "all culled: nothing raised");
+        }
+    }
+
+    /// The same program on the card and on the software device: what groups of it leave behind their
+    /// place, together, is a draw of them all up to the last live triangle.
+    #[test]
+    fn what_records_programs_say_is_a_draw_of_what_is_seen() {
+        use super::super::mesh_records::{SEEN_BYTES, SLOT_MESH_PLACE, Seen, TEST_SEEN};
+        const GROUPS: u32 = 7;
+        const UAV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let shaders = [(Seen::Told, false), (Seen::Counted, false), (Seen::Counted, true)].map(|(seen, cull_all)| {
+            TEST_SEEN.set(Some(seen));
+            let shader = half_culled_records(cull_all);
+            TEST_SEEN.set(None);
+            shader
+        });
+        let expected = [[0, 93, GROUPS, 0, 0, 0, 0, 0], [0, 93, GROUPS, 0, 0, 0, 0, 16 * GROUPS], [0; 8]];
+        let _one = crate::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, warp) in [("the card", false), ("the software device", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("{name}: {e}; skipped");
+                    continue;
+                }
+            };
+            for (shader, expected) in shaders.iter().zip(expected) {
+                let (root, pso) = host.compute_pipeline(shader).expect("a pipeline");
+                assert!(shader.root_cbvs.is_empty() && shader.root_srvs.is_empty(), "records and their place alone");
+                let mut views = shader.root_uavs.clone();
+                views.sort_unstable();
+                views.dedup();
+                // SAFETY: D3D12 calls on live objects with valid descriptions; what the list names outlives its
+                // execution, waited for below. (New buffers are zero.)
+                let got = unsafe {
+                    let device = &host.device;
+                    let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+                    let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list: ID3D12GraphicsCommandList =
+                        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                    let back = buffer(device, u64::from(SEEN_BYTES), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pso);
+                    let buffers: Vec<_> = views.iter().map(|_| buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, UAV)).collect();
+                    let user = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                    list.SetComputeRoot32BitConstants(0, user.len() as u32, user.as_ptr().cast(), 0);
+                    for (k, b) in buffers.iter().enumerate() {
+                        list.SetComputeRootUnorderedAccessView(1 + k as u32, b.GetGPUVirtualAddress());
+                    }
+                    list.Dispatch(GROUPS, 1, 1);
+                    let place = &buffers[views.iter().position(|&v| v == SLOT_MESH_PLACE).expect("the place")];
+                    list.ResourceBarrier(&[transition(place, UAV, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyBufferRegion(&back, 0, place, 0, u64::from(SEEN_BYTES));
+                    list.Close().unwrap();
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                    queue.Signal(&fence, 1).unwrap();
+                    let start = std::time::Instant::now();
+                    while fence.GetCompletedValue() < 1 {
+                        assert!(start.elapsed().as_secs() < 60, "the dispatch did not complete");
+                        std::thread::yield_now();
+                    }
+                    let mut p = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut p)).unwrap();
+                    p.cast::<[u32; 8]>().read()
+                };
+                assert_eq!(got, expected, "{name}");
+            }
+        }
+    }
+
     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the
     /// region from the table at `s[8:9]`): only compute programs take a skip wave-wide, so each
     /// lane keeps its own descriptor (non-uniform) and the mesh program still translates.
