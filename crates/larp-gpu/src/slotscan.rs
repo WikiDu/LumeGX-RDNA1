@@ -104,7 +104,7 @@ impl Runs {
             .filter_map(|first| {
                 let [taken, given] = self.0.get(first)?.each_ref().map(|w| w.load(Relaxed));
                 let len = (taken & 0xf_ffff) as usize;
-                let given = (given != 0).then_some(((given >> 32) as u32 - 1, given as u32));
+                let given = (given != 0).then(|| ((given >> 32) as u32 - 1, given as u32));
                 (first + len > at).then_some(Run { taken: taken >> 20, len, given })
             })
             .max_by_key(|run| run.taken)
