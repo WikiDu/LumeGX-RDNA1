@@ -32,6 +32,26 @@ float4 many(uint v : SV_VertexID, uint group : SV_InstanceID) : SV_Position {
     uint r = record(group), t = v / 3;
     return t < (r & 255) ? corner(v % 3, (r >> 8 & 255) + t, 0.5) : float4(0, 0, 0, 1);
 }
+// Four groups, each with up to four live triangles far apart among its many: the item's low byte is
+// their first column, the bits after it say which live, four a group. As a program with
+// `LARP_MESH_SEEN` they say behind the place how far they go.
+[numthreads(1, 1, 1)] void holes(uint3 id : SV_GroupID) {
+    uint live = item >> (8 + 4 * id.x) & 15u, was;
+    records.Store(place.Load(0) + id.x * 256u, live << 8 | (item & 255) + 4 * id.x);
+    if (live != 0) {
+        place.InterlockedMax(4, (firstbithigh(live) * 31 + 1) * 3, was);
+        place.InterlockedMax(8, id.x + 1, was);
+        place.InterlockedAdd(28, countbits(live), was);
+    }
+}
+[numthreads(1, 1, 1)] void silent(uint3 id : SV_GroupID) {
+    records.Store(place.Load(0) + id.x * 256u, (item >> (8 + 4 * id.x) & 15u) << 8 | (item & 255) + 4 * id.x);
+}
+float4 apart(uint v : SV_VertexID, uint group : SV_InstanceID) : SV_Position {
+    uint r = record(group), t = v / 3;
+    bool live = t % 31 == 0 && t < 124 && (r >> (8 + t / 31) & 1) != 0;
+    return live ? corner(v % 3, (r & 255) + t / 31, (group + 1) / 8.0) : float4(0, 0, 0, 1);
+}
 ";
 const WIDTH: u32 = 64;
 /// The most triangles of a record of `many`.
@@ -42,6 +62,9 @@ struct Kit {
     alone: HostPipeline,
     told: HostPipeline,
     many: HostPipeline,
+    /// Says what is seen of its records; the same, but it says nothing.
+    holes: HostPipeline,
+    silent: HostPipeline,
     args: ID3D12Resource,
     depth: ID3D12Resource,
     view: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -76,8 +99,8 @@ impl Kit {
                 pShaderBytecode: b.GetBufferPointer(),
                 BytecodeLength: b.GetBufferSize(),
             };
-            let mesh = |vs: windows::core::PCSTR, constant: bool, corners: u32| {
-                let write = compiled(windows::core::s!("write"), windows::core::s!("cs_5_1"));
+            let mesh_by = |cs: windows::core::PCSTR, vs: windows::core::PCSTR, constant: bool, corners: u32| {
+                let write = compiled(cs, windows::core::s!("cs_5_1"));
                 let draw = compiled(vs, windows::core::s!("vs_5_1"));
                 let (cs_root, vs_root) = (root(host, true), root(host, constant));
                 let compute: ID3D12PipelineState = host
@@ -121,15 +144,23 @@ impl Kit {
                     writes_indices: false,
                     indexed: false,
                     header: None,
+                    says_seen: false,
                 }));
                 p
             };
+            let mesh = |vs, constant, corners| mesh_by(windows::core::s!("write"), vs, constant, corners);
             let (alone, told) = (mesh(windows::core::s!("alone"), false, 3), mesh(windows::core::s!("told"), true, 3));
             let mut many = mesh(windows::core::s!("many"), false, 3 * MOST);
             many.records.as_mut().unwrap().header = Some(crate::pipeline::fullest::Header { table: 1, at: 32, zero: Some(0) });
+            let [holes, silent] = [windows::core::s!("holes"), windows::core::s!("silent")].map(|cs| {
+                let mut p = mesh_by(cs, windows::core::s!("apart"), false, 3 * MOST);
+                p.records.as_mut().unwrap().says_seen = true;
+                p
+            });
             assert!(alone.draws_records_alone() && !told.draws_records_alone());
-            let (args, words) = host.upload_buffer(crate::hostmem::Pool::Bind, 12).unwrap();
-            words.cast::<[u32; 3]>().write([1, 1, 1]);
+            // (One group, and at 12 four.)
+            let (args, words) = host.upload_buffer(crate::hostmem::Pool::Bind, 24).unwrap();
+            words.cast::<[u32; 6]>().write([1, 1, 1, 4, 1, 1]);
             let heap: ID3D12DescriptorHeap = host
                 .device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() })
@@ -152,7 +183,7 @@ impl Kit {
                 .unwrap();
             let (depth, view) = (depth.unwrap(), heap.GetCPUDescriptorHandleForHeapStart());
             host.device.CreateDepthStencilView(&depth, None, view);
-            Kit { alone, told, many, args, depth, view, _heap: heap }
+            Kit { alone, told, many, holes, silent, args, depth, view, _heap: heap }
         }
     }
 
@@ -359,6 +390,123 @@ fn what_has_no_room_is_drawn_bound_once_too() {
         }
         assert_eq!(crate::meshrecords::taken_for_test(), if once { 18 } else { 0 }, "the binds left out");
     }
+}
+
+/// Draws that go as far as something is seen give the picture of those that launch all a group may
+/// have: with holes, groups and whole executions of which nothing is seen, a batch that shares its places
+/// with one before, clamps before and after the wait, and what has no room in its batch.
+#[test]
+#[ignore = "the software device: LARP_WARP=1; run alone"]
+fn draws_as_far_as_something_is_seen_are_the_same_picture() {
+    use crate::meshrecords::seen;
+    let _one = crate::softdevice::one();
+    let host = crate::host::host().expect("D3D12");
+    let mut kit = Kit::new(host);
+    let run = |kit: &Kit, p: &HostPipeline, batches: &[&[(u32, u32)]], way: u8, early: bool, again: bool| {
+        seen::FOR_TEST.store(way, Relaxed);
+        crate::meshrecords::TEST_EARLY.store(early, Relaxed);
+        let got = drawn(kit, false, |state, list| {
+            for batch in batches {
+                for (k, &(column, live)) in batch.iter().enumerate() {
+                    set(&mut state.graphics, 0, Root::Constants(vec![live << 8 | column]));
+                    assert!(state.defer_mesh(list, p, p.records.as_deref().unwrap(), (&kit.args, 12), None, 12));
+                    // One among them that says nothing of what is seen: drawn in full.
+                    if k == 0 {
+                        kit.mesh(state, list, 63, false);
+                    }
+                }
+                crate::meshrecords::set_again_for_test(again);
+                state.flush_mesh(list);
+                crate::meshrecords::set_again_for_test(false);
+            }
+        });
+        crate::meshrecords::TEST_EARLY.store(false, Relaxed);
+        seen::FOR_TEST.store(1, Relaxed);
+        got
+    };
+    let expected = |batches: &[&[(u32, u32)]]| {
+        let mut all = vec![1.0f32; WIDTH as usize];
+        all[63] = 0.75;
+        for &(column, live) in batches.iter().copied().flatten() {
+            for bit in (0..16).filter(|bit| live >> bit & 1 != 0) {
+                all[(column + bit) as usize] = (bit / 4 + 1) as f32 / 8.0;
+            }
+        }
+        all
+    };
+    let pictures: [&[&[(u32, u32)]]; 6] = [
+        // Everything; a hole at the start, in the middle and at the end; nothing at all.
+        &[&[(0, 0xffff), (16, 0x0ff0), (32, 0)]],
+        &[&[(0, 0x8421), (16, 0x1248), (32, 0x0001)]],
+        &[&[(0, 0), (16, 0x4000), (32, 0x0100)]],
+        // The second batch of a pair, then one that has the first one's places again, with more and with less seen.
+        &[&[(0, 0x0001)], &[(16, 0x8000)], &[(32, 0x0110)], &[(40, 0)]],
+        &[&[(0, 0x000f), (8, 0)], &[(16, 0)], &[(20, 0x8001), (40, 0x0010)], &[(44, 0x0002)]],
+        &[&[(0, 0)], &[(8, 0)]],
+    ];
+    for batches in pictures {
+        let expected = expected(batches);
+        for early in [false, true] {
+            for way in [1, 2] {
+                assert_eq!(run(&kit, &kit.holes, batches, way, early, false), expected, "{batches:x?} way {way} early {early}");
+            }
+        }
+        // The draws do take what the passes say: of a program that says nothing, nothing is there.
+        let mut nothing = vec![1.0f32; WIDTH as usize];
+        nothing[63] = 0.75;
+        assert_eq!(run(&kit, &kit.silent, batches, 1, false, false), expected);
+        assert_eq!(run(&kit, &kit.silent, batches, 2, false, false), nothing);
+    }
+    // Two of the executions fit, the others run after the batch, in full.
+    let room = crate::meshrecords::batch_room(crate::meshrecords::records().unwrap());
+    kit.holes.records.as_mut().unwrap().record_bytes = (room / 5) as u32 & !255;
+    let batches: &[&[(u32, u32)]] = &[&[(0, 0x8421), (16, 0x0210), (32, 0x8001), (48, 0x0101)]];
+    let expected = expected(batches);
+    for early in [false, true] {
+        for way in [1, 2] {
+            assert_eq!(run(&kit, &kit.holes, batches, way, early, true), expected, "no room, way {way} early {early}");
+            let less = run(&kit, &kit.holes, batches, way, early, false);
+            assert!(less != expected && less.iter().zip(&expected).all(|(g, e)| g == e || *g == 1.0), "some had no room: {less:?}");
+        }
+    }
+    seen::FOR_TEST.store(0, Relaxed);
+}
+
+/// With `LARP_MESH_SEEN=turns` the clamps add up what was launched, whichever way.
+#[test]
+#[ignore = "the software device: LARP_WARP=1 LARP_MESH_SEEN=turns; run alone"]
+fn what_is_launched_is_counted() {
+    use crate::meshrecords::seen;
+    let _one = crate::softdevice::one();
+    if !seen::counted() {
+        return;
+    }
+    let host = crate::host::host().expect("D3D12");
+    let kit = Kit::new(host);
+    let batch = |live: u32| {
+        drawn(&kit, false, |state, list| {
+            for _ in 0..2 {
+                set(&mut state.graphics, 0, Root::Constants(vec![live << 8]));
+                let r = kit.holes.records.as_deref().unwrap();
+                assert!(state.defer_mesh(list, &kit.holes, r, (&kit.args, 12), None, 12));
+            }
+            state.flush_mesh(list);
+        })
+    };
+    // (What a list's batches had is added up when their places are used again, and read when its budget is.)
+    for way in [1, 2] {
+        seen::FOR_TEST.store(way, Relaxed);
+        (0..4).for_each(|_| _ = batch(0x0124));
+        seen::taken_for_test();
+        for _ in 0..8 {
+            batch(0x0124);
+        }
+        let [most, last, live] = seen::taken_for_test();
+        assert!(live > 0, "counted");
+        // Four groups of 128; three groups up to the third of four, 31 apart, and three triangles.
+        assert_eq!((most * 3, last * 3), (live * 4 * 128, live * 3 * 63), "way {way}");
+    }
+    seen::FOR_TEST.store(0, Relaxed);
 }
 
 /// A thread's later batches work in the vectors of its first, which hold nothing between them.

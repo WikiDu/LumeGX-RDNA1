@@ -155,8 +155,8 @@ pub use lower::{
 pub use bary::{barycentrics_gs, needs_barycentrics_gs};
 pub use mesh_records::records_corner_weights;
 pub use mesh_records::{
-    MeshRecordLayout, SLOT_MESH_INDICES, SLOT_MESH_PLACE, SLOT_MESH_RECORDS, mesh_record_layout, mesh_record_layout_of, mesh_records_vs,
-    mesh_records_vs_indexed,
+    MeshRecordLayout, SEEN_BYTES, SEEN_DRAW_AT, SEEN_LIVE_AT, SLOT_MESH_INDICES, SLOT_MESH_PLACE, SLOT_MESH_RECORDS, Seen, mesh_record_layout,
+    mesh_record_layout_of, mesh_records_vs, mesh_records_vs_indexed, mesh_seen,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

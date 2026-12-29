@@ -50,6 +50,8 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("mesh_edge_flags", 1),
     // Mesh records with an index list (`LARP_MESH_RECORDS_INDEXED=1`).
     ("mesh_index_list", 1),
+    // Mesh records' programs that say how much of them is seen (`LARP_MESH_SEEN`).
+    ("mesh_seen", 1),
     // Mesh records' dense component planes (`emit::mesh_records`): the record's layout, so a
     // kept compute program and a vertex shader made now must not disagree on it. Taken
     // everywhere here: which hosts run records is the host device's fact, not this crate's,
@@ -95,6 +97,7 @@ fn takes(name: &str) -> bool {
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "mesh_index_list" => lower::mesh_index_list(),
+        "mesh_seen" => super::mesh_seen() != super::Seen::No,
         "nonuniform_first_lane" => super::shader::ps_nonuniform_first_lane(),
         "resolve_offsets" => super::keep_resolve_offsets(),
         "empty_walks" => lower::empty_walks(),

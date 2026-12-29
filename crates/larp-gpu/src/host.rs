@@ -15322,9 +15322,17 @@ impl HostList {
                 if spent >= 1 << 27 {
                     BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
                 }
-                // Words 5 and 6, but in a diagnostics build: triangles launched and left out.
+                // Words 5 and 6, but in a diagnostics build: triangles launched and left out; or
+                // with word 7, those of batches past (`crate::meshrecords::seen`).
                 #[cfg(not(feature = "diagnostics"))]
-                crate::pieces::fullest::launched(words.add(5).read_volatile(), words.add(6).read_volatile());
+                {
+                    let [a, b, c] = [5, 6, 7].map(|k| words.add(k).read_volatile());
+                    if crate::meshrecords::seen::counted() {
+                        crate::meshrecords::seen::launched([a, b, c]);
+                    } else {
+                        crate::pieces::fullest::launched(a, b);
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
                     note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
@@ -17605,6 +17613,7 @@ impl Meter {
             crate::rthold::window();
             crate::spared::window(window_frames);
             crate::meshrecords::window(window_frames);
+            crate::meshrecords::seen::window(window_frames);
             crate::pieces::fullest::window(window_frames);
             twins_behind_line(window_frames);
             crate::timeline::window();
@@ -18519,6 +18528,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     // (Before all else: no lock another thread may keep is taken on the way.)
     shown_lost("Present", result);
     crate::overlay::perf::presented();
+    crate::meshrecords::seen::presented();
     if result.0 == 0 {
         return;
     }

@@ -17442,8 +17442,55 @@ impl<'a> Lower<'a> {
         }
         let indices = indices.map(|i| self.s.m.select(c, culled, z, i));
         self.mesh_indices_out(c, flat, indices);
+        if self.records.is_some() {
+            self.mesh_seen_out(flat, culled);
+        }
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    /// Mesh with records and [`super::mesh_seen`]: the lanes here export primitive `prim` each, live
+    /// but where `culled`. One lane of the wave raises the draw's vertices to those up to the wave's
+    /// last live primitive, and its groups to those up to this one.
+    fn mesh_seen_out(&mut self, prim: V, culled: V) {
+        use super::mesh_records::{SEEN_DRAW_AT, SEEN_LIVE_AT, SLOT_MESH_PLACE, Seen, mesh_seen};
+        let seen = mesh_seen();
+        if seen == Seen::No {
+            return;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let i32t = self.s.t.i32;
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+        let no = self.s.m.bool(false);
+        let live = self.s.m.cmp(self.cur, pred::EQ, culled, no);
+        let kept = self.begin_guarded(Some(live));
+        let c = self.cur;
+        let one = self.s.m.i32(1);
+        let past = self.s.m.bin(c, Bin::Add, prim, one);
+        // (Of the live lanes: the largest, unsigned; and how many.)
+        let (sum, max, signed, unsigned) = (self.s.m.i8(0), self.s.m.i8(3), self.s.m.i8(0), self.s.m.i8(1));
+        let last = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[past, max, unsigned]);
+        let count = (seen == Seen::Counted)
+            .then(|| self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, signed]));
+        let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[prim]);
+        let mine = self.s.m.cmp(c, pred::EQ, first, prim);
+        let told = self.begin_guarded(Some(mine));
+        let c = self.cur;
+        let three = self.s.m.i32(3);
+        let vertices = self.s.m.bin(c, Bin::Mul, last, three);
+        let groups = self.s.m.bin(c, Bin::Add, group, one);
+        let place = self.s.root_uav_handle(SLOT_MESH_PLACE);
+        let undef = self.s.m.undef(i32t);
+        const ADD: u32 = 0;
+        const UMAX: u32 = 7;
+        let all = [(UMAX, SEEN_DRAW_AT, Some(vertices)), (UMAX, SEEN_DRAW_AT + 4, Some(groups)), (ADD, SEEN_LIVE_AT, count)];
+        for (how, byte, value) in all {
+            let Some(value) = value else { continue };
+            let (how, byte) = (self.s.m.i32(how), self.s.m.i32(byte));
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[place, how, byte, undef, undef, value]);
+        }
+        self.end_guarded(told, &[]);
+        self.end_guarded(kept, &[]);
     }
 
     /// The per-vertex arbitrary row no mesh output entry names but one

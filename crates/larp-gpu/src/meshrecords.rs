@@ -13,6 +13,8 @@
 
 use std::sync::OnceLock;
 
+pub(crate) mod seen;
+
 use crate::madeonce::{MadeOnce, Not};
 use crate::shortmem::Of;
 
@@ -453,10 +455,17 @@ pub(crate) fn before_batch(list: &crate::host::HostList, r: &Records) {
     if !precise_on() {
         return barriers(list.list(), &[Some(uav(r)), Some(uav_of(places))]);
     }
-    let both = [&r.buffer, places].map(|buffer| D3D12_BUFFER_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    // (With `LARP_MESH_SEEN` draws take their arguments from the place words too.)
+    let read = (D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    let fetched = if seen::made() {
+        (read.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, read.1 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT)
+    } else {
+        read
+    };
+    let both = [(&r.buffer, read), (places, fetched)].map(|(buffer, (sync, access))| D3D12_BUFFER_BARRIER {
+        SyncBefore: sync,
         SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessBefore: access,
         AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         // SAFETY: a borrowed pointer the barrier never releases.
         pResource: unsafe { std::mem::transmute_copy(buffer) },

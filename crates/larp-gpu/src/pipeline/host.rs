@@ -1092,6 +1092,9 @@ pub(crate) struct MeshRecords {
     /// Where the mesh says how many triangles its groups have, for a program that is known to have
     /// no more (`crate::pieces::fullest`).
     pub(crate) header: Option<super::fullest::Header>,
+    /// The compute pass says how much of its records is seen (`crate::meshrecords::seen`): not where
+    /// another program runs in place of its translation.
+    pub(crate) says_seen: bool,
 }
 
 #[cfg(test)]
@@ -1413,6 +1416,7 @@ impl HostPipeline {
         let header = (!translated.replaced)
             .then(|| super::fullest::header(&ms.hash, &translated.used, constants.map(|u| u.slot)))
             .flatten();
+        let says_seen = !translated.replaced && larp_shader::emit::mesh_seen() != larp_shader::emit::Seen::No;
         draw.mesh = true;
         draw.name = format!("{shaders:?} as records");
         draw.records = Some(Box::new(MeshRecords {
@@ -1423,6 +1427,7 @@ impl HostPipeline {
             writes_indices,
             indexed,
             header,
+            says_seen,
         }));
         tracing::debug!(?shaders, record_bytes = layout.record_bytes(), "mesh records: pipeline made");
         Some(draw)
